@@ -71,8 +71,23 @@ fn init_tracing() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
-    let cli = Cli::parse();
+    let result = run(Cli::parse()).await;
+    // Free a local model before exit handlers run: with one still on the
+    // GPU, llama.cpp's Metal backend aborts as the process ends.
+    if !rocinante_core::provider_factory::release_local_model() {
+        let code = match &result {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error: {e:?}");
+                1
+            }
+        };
+        rocinante_core::provider_factory::exit_now(code);
+    }
+    result
+}
 
+async fn run(cli: Cli) -> anyhow::Result<()> {
     // Before config load: --update must work even with a broken config or
     // no reachable model server.
     if cli.update {

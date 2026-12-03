@@ -979,8 +979,10 @@ model = "qwen3:8b"
         );
         let env = |var: &str| (var == "NVIDIA_API_KEY").then(|| "key".to_string());
         drop_keyless_providers(&mut config, &env);
+        // Only nvidia is checked: providers injected from the real
+        // environment (e.g. bedrock) lack keys in this fake one.
         assert!(config.providers.contains_key("nvidia"));
-        assert!(config.keyless_providers.is_empty());
+        assert!(!config.keyless_providers.contains_key("nvidia"));
     }
 
     #[test]

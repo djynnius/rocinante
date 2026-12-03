@@ -337,8 +337,7 @@ pub async fn run(
                                 println!("{line}");
                             }
                             if outcome.removed {
-                                std::io::stdout().flush().ok();
-                                std::process::exit(0);
+                                rocinante_core::provider_factory::exit_now(0);
                             }
                         }
                         Err(e) => eprintln!("\x1b[31muninstall failed: {e:#}\x1b[0m"),

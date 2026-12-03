@@ -164,6 +164,39 @@ fn llama_provider(
     Err(FactoryError::NoEmbeddedLlama)
 }
 
+/// Free the embedded llama.cpp model, if one is loaded, before the process
+/// exits: on macOS llama.cpp's Metal backend aborts at exit while a model
+/// is still on the GPU. False when a turn in progress would not stop in
+/// time; then the caller should skip exit handlers (`exit_now`).
+pub fn release_local_model() -> bool {
+    #[cfg(feature = "llama")]
+    {
+        rocinante_llama::release(std::time::Duration::from_secs(3))
+    }
+    #[cfg(not(feature = "llama"))]
+    {
+        true
+    }
+}
+
+/// End the process at once with `code`, after flushing stdout and stderr,
+/// without running C and C++ exit handlers (where a model still loaded
+/// makes llama.cpp's Metal backend abort). Frees the local model first
+/// when it can, so the normal exit path runs.
+pub fn exit_now(code: i32) -> ! {
+    use std::io::Write as _;
+    if release_local_model() {
+        std::process::exit(code);
+    }
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    // SAFETY: ends the process; nothing runs after it.
+    unsafe { _exit(code) }
+}
+
 /// Whether `provider` names an embedded-llama.cpp provider.
 pub fn is_llama_provider(config: &Config, provider: &str) -> bool {
     matches!(

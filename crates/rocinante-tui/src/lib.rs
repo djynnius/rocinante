@@ -484,7 +484,7 @@ async fn event_loop(
                                     // recreate the files we just deleted.
                                     terminal.draw(|f| view(&app, f))?;
                                     restore_terminal();
-                                    std::process::exit(0);
+                                    rocinante_core::provider_factory::exit_now(0);
                                 }
                             }
                             Err(e) => app.push_notice(format!("uninstall failed: {e:#}")),

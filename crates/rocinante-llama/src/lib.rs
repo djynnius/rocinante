@@ -165,7 +165,7 @@ impl Provider for LlamaProvider {
             calibrator: Arc::clone(&self.calibrator),
         };
         worker()
-            .send(job)
+            .send(Msg::Turn(job))
             .map_err(|_| ProviderError::Wire("the llama.cpp worker has stopped".into()))?;
         Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
@@ -274,10 +274,18 @@ fn ensure_init() {
     });
 }
 
-fn worker() -> &'static mpsc::Sender<Job> {
-    static WORKER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+/// What the worker thread is asked to do.
+enum Msg {
+    Turn(Job),
+    /// Free the loaded model, then acknowledge.
+    Release(mpsc::Sender<()>),
+}
+
+static WORKER: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
+
+fn worker() -> &'static mpsc::Sender<Msg> {
     WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<Msg>();
         std::thread::Builder::new()
             .name("llama".into())
             .spawn(move || run_worker(rx))
@@ -329,10 +337,34 @@ impl Drop for Held {
     }
 }
 
-fn run_worker(rx: mpsc::Receiver<Job>) {
+/// Free the loaded model before the process exits, waiting up to
+/// `timeout` for a turn in progress to stop. On macOS, llama.cpp's Metal
+/// backend aborts at exit ("GGML_ASSERT([rsets->data count] == 0)") if a
+/// model is still on the GPU, and the worker thread never ends on its own.
+/// Returns false when the model could not be freed in time.
+pub fn release(timeout: std::time::Duration) -> bool {
+    let Some(worker) = WORKER.get() else {
+        return true; // no local model was ever used
+    };
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if worker.send(Msg::Release(ack_tx)).is_err() {
+        return true; // the worker is gone, and its model with it
+    }
+    ack_rx.recv_timeout(timeout).is_ok()
+}
+
+fn run_worker(rx: mpsc::Receiver<Msg>) {
     ensure_init();
     let mut held: Option<Held> = None;
-    while let Ok(job) = rx.recv() {
+    while let Ok(msg) = rx.recv() {
+        let job = match msg {
+            Msg::Turn(job) => job,
+            Msg::Release(ack) => {
+                held = None;
+                let _ = ack.send(());
+                continue;
+            }
+        };
         if job.tx.is_closed() {
             continue; // cancelled while queued
         }
