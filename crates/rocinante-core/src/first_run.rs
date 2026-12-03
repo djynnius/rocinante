@@ -176,6 +176,7 @@ fn api_providers(config: &Config) -> Vec<String> {
                 ProviderConfig::Anthropic { .. }
                     | ProviderConfig::Gemini { .. }
                     | ProviderConfig::Openai { .. }
+                    | ProviderConfig::Bedrock { .. }
             )
         })
         .map(|(name, _)| name.clone())

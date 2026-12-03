@@ -45,8 +45,9 @@ Full documentation: **[djynnius.github.io/rocinante](https://djynnius.github.io/
   provider's reasoning knob — Anthropic thinking budgets, OpenAI
   `reasoning_effort`, Ollama think levels
 - **Providers**: Ollama (native API: `num_ctx`, `keep_alive`, structured
-  outputs), plus OpenAI-compatible, Anthropic, and Gemini for subagents or as
-  the main model
+  outputs), plus OpenAI-compatible (OpenAI, xAI's Grok, OpenRouter, NVIDIA,
+  …), Anthropic, Gemini and Amazon Bedrock (Converse) for subagents or as the
+  main model
 - **Embedded llama.cpp**: GGUF models run inside Rocinante, with nothing else
   to install. `/localmodel` lists your model folder (it asks for it the first
   time), `/localmodel /path/to/model.gguf` uses any file, and local models
@@ -301,8 +302,9 @@ rocinante --model local/Qwen3.5-4B-Q4_0           # a GGUF from your model folde
 ```
 
 \* Cloud providers activate automatically when their key is in the
-environment — `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OPENAI_API_KEY` —
-no config file required.
+environment — `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`,
+`XAI_API_KEY` (Grok: `xai/…`) or AWS credentials (Bedrock: `bedrock/…`,
+with `AWS_REGION` set) — no config file required.
 
 Mid-session, `/model` opens a **picker overlay** listing everything
 switchable (config aliases plus every tag your Ollama server reports,
@@ -386,7 +388,7 @@ hide = ["vue"]   # leave these out of Rocinante (Claude Code still uses them)
 | Crate | Role |
 |---|---|
 | `rocinante-core` | Agent loop, tools, permissions, sessions, context, skills — a pure library over event channels |
-| `rocinante-providers` | `Provider` trait + Ollama/OpenAI/Anthropic/Gemini implementations |
+| `rocinante-providers` | `Provider` trait + Ollama/OpenAI/Anthropic/Gemini/Bedrock implementations |
 | `rocinante-llama` | The embedded llama.cpp provider: GGUF models in-process (C++ shim over llama.cpp's `common`), plus whisper.cpp built on the same ggml |
 | `rocinante-voice` | `/talk`: microphone capture, voice-activity detection, model downloads, the listening loop, and replies read aloud with Phonon |
 | `rocinante-tui` | ratatui terminal UI |

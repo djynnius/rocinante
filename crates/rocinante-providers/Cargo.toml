@@ -16,6 +16,9 @@ tracing.workspace = true
 bytes = "1"
 async-stream = "0.3"
 eventsource-stream = "0.2"
+# Bedrock request signing (AWS Signature Version 4).
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"

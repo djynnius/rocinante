@@ -54,9 +54,10 @@ pub struct Config {
     /// tell the user what was ignored and suggest `/trust`.
     #[serde(skip)]
     pub untrusted_stripped: Vec<String>,
-    /// API providers switched off at load because their key's environment
-    /// variable is not set: provider name -> variable. Their models are
-    /// left out of model lists and fail to resolve with a clear error.
+    /// API providers switched off at load because their credentials are
+    /// missing: provider name -> why (e.g. "`NVIDIA_API_KEY` is not set").
+    /// Their models are left out of model lists and fail to resolve with a
+    /// clear error.
     #[serde(skip)]
     pub keyless_providers: BTreeMap<String, String>,
 }
@@ -162,6 +163,28 @@ pub enum ProviderConfig {
         #[serde(default = "default_concurrency")]
         concurrency: u32,
     },
+    /// Amazon Bedrock's Converse API. Signs in with a Bedrock API key (the
+    /// variable `api_key_env` names) or IAM access keys (environment, or
+    /// `~/.aws/credentials`). Models are Bedrock model IDs or inference
+    /// profiles, e.g. `bedrock/us.anthropic.claude-…`.
+    Bedrock {
+        /// AWS region; unset = AWS_REGION, AWS_DEFAULT_REGION, or the
+        /// profile's region in `~/.aws/config`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        /// Profile for keys in `~/.aws/credentials`; unset = AWS_PROFILE,
+        /// else `default`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(default = "default_bedrock_key_env")]
+        api_key_env: String,
+        /// Endpoint override (a VPC endpoint, a proxy); unset = the
+        /// region's `bedrock-runtime` endpoint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+        #[serde(default = "default_concurrency")]
+        concurrency: u32,
+    },
     /// The embedded llama.cpp: GGUF files run inside Rocinante, nothing to
     /// install. Built in as `[providers.local]`; models are `local/<name>`
     /// (see `/localmodel`).
@@ -243,6 +266,10 @@ impl<'de> Deserialize<'de> for Slots {
 fn default_cloud_concurrency() -> u32 {
     3
 }
+fn default_bedrock_key_env() -> String {
+    rocinante_providers::bedrock::DEFAULT_KEY_ENV.to_string()
+}
+
 fn default_concurrency() -> u32 {
     4
 }
@@ -760,19 +787,19 @@ impl Config {
         name.trim() == "main" && !self.models.contains_key("main")
     }
 
-    /// `(provider, variable)` when `name` is a model on a provider that is
-    /// off because its API key's environment variable is not set.
+    /// `(provider, why)` when `name` is a model on a provider that is off
+    /// because its credentials are missing.
     pub fn missing_key(&self, name: &str) -> Option<(String, String)> {
         let provider = self.resolve_model(name)?.provider;
-        let var = self.keyless_providers.get(&provider)?.clone();
-        Some((provider, var))
+        let why = self.keyless_providers.get(&provider)?.clone();
+        Some((provider, why))
     }
 
     /// One startup warning per provider switched off for a missing key.
     pub fn keyless_notices(&self) -> Vec<String> {
         self.keyless_providers
             .iter()
-            .map(|(provider, var)| {
+            .map(|(provider, why)| {
                 let models: Vec<&str> = self
                     .models
                     .iter()
@@ -788,8 +815,8 @@ impl Config {
                 // Code quotes keep the underscores when the TUI renders
                 // the notice as Markdown.
                 format!(
-                    "`{var}` is not set, so the `{provider}` provider is off{models}. \
-                     Set it and restart Rocinante to use it."
+                    "{why}, so the `{provider}` provider is off{models}. \
+                     Set it up and restart Rocinante to use it."
                 )
             })
             .collect()

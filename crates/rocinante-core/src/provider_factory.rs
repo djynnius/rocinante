@@ -16,10 +16,10 @@ pub enum FactoryError {
     UnknownProvider(String),
     #[error("environment variable `{0}` is not set")]
     MissingKey(String),
-    #[error(
-        "`{var}` is not set, so the `{provider}` provider is off; set it and restart Rocinante"
-    )]
-    KeylessProvider { provider: String, var: String },
+    #[error("{why}, so the `{provider}` provider is off; set it up and restart Rocinante")]
+    KeylessProvider { provider: String, why: String },
+    #[error("{0}")]
+    Setup(String),
     #[error("{0}")]
     LocalModel(String),
     #[error(
@@ -40,9 +40,9 @@ pub fn resolve(config: &Config, alias: &str) -> Result<ResolvedModel, FactoryErr
         .ok_or_else(|| FactoryError::UnknownModel(alias.into()))?;
     let provider_config = config.providers.get(&model.provider).ok_or_else(|| {
         match config.keyless_providers.get(&model.provider) {
-            Some(var) => FactoryError::KeylessProvider {
+            Some(why) => FactoryError::KeylessProvider {
                 provider: model.provider.clone(),
-                var: var.clone(),
+                why: why.clone(),
             },
             None => FactoryError::UnknownProvider(model.provider.clone()),
         }
@@ -94,6 +94,25 @@ pub fn resolve(config: &Config, alias: &str) -> Result<ResolvedModel, FactoryErr
                 base_url.clone(),
                 key(api_key_env)?,
             )),
+            false,
+        ),
+        ProviderConfig::Bedrock {
+            region,
+            profile,
+            api_key_env,
+            base_url,
+            ..
+        } => (
+            Arc::new(
+                rocinante_providers::bedrock::BedrockProvider::new(
+                    model.provider.clone(),
+                    base_url.as_deref(),
+                    region.as_deref(),
+                    api_key_env,
+                    profile.as_deref(),
+                )
+                .map_err(FactoryError::Setup)?,
+            ),
             false,
         ),
         // `is_local` means "an Ollama runner" to the scheduler; the embedded

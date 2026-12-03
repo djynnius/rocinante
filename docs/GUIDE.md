@@ -28,8 +28,11 @@ set model whenever none is remembered, put `model = "<name>"` under
 `[defaults]` in `~/.rocinante/config.toml`. Non-interactive use
 (`rocinante ask …`, piped input) needs `--model`, a previously-chosen model,
 or `[defaults] model`, otherwise it asks you to pick one. Any cloud key in
-your environment (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`)
-activates that provider automatically and it appears in the picker.
+your environment activates that provider automatically and it appears in the
+picker: `ANTHROPIC_API_KEY` (`anthropic/…`), `GEMINI_API_KEY` (`gemini/…`),
+`OPENAI_API_KEY` (`openai/…`), `XAI_API_KEY` (xAI's Grok, `xai/…`) and
+AWS credentials (`bedrock/…`: a Bedrock API key in
+`AWS_BEARER_TOKEN_BEDROCK`, or IAM keys; see Amazon Bedrock below).
 
 **No Ollama?** When Ollama isn't running (or has no models yet), the picker
 works like `/localmodel` instead: it lists the GGUF files in your model
@@ -159,6 +162,7 @@ maps per provider:
 | Ollama (gpt-oss family) | thinking off | `think: "medium"` | `think: "high"` |
 | Ollama (other models) | thinking off | `think: true`* | `think: true`* |
 | Gemini | — | — | — (not yet wired) |
+| Amazon Bedrock | — | — | — (not yet wired; models that always reason, such as DeepSeek-R1, still stream it dim) |
 
 \* On local models thinking activation stays explicit — `/think on` turns
 it on (not every local model supports it), and `/effort` sets the level.
@@ -331,8 +335,9 @@ It needs Google Chrome, Chromium, Microsoft Edge or Brave. Without one, the
 | `back`, `close` | go back a page; close the window |
 
 **Models that can see** get the screenshots: Ollama models whose
-capabilities include vision (Rocinante asks Ollama), and Anthropic, Gemini
-and OpenAI-compatible models. Every other model is told it can't see the
+capabilities include vision (Rocinante asks Ollama), Anthropic, Gemini and
+OpenAI-compatible models, and on Bedrock the Claude, Nova (not Micro),
+Llama 3.2 Vision, Llama 4 and Pixtral models. Every other model is told it can't see the
 image and uses `snapshot`, which spells out what a reviewer would flag: the
 page scrolling sideways (and what sticks out), images that failed to load,
 buttons or links covered by another element, and a missing viewport tag on a
@@ -419,6 +424,17 @@ concurrency = 4           # concurrent requests to this provider
 type = "openai"
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"  # not set → this provider is off, with a warning
+
+[providers.xai]           # auto-injected when XAI_API_KEY is set (Grok)
+type = "openai"
+base_url = "https://api.x.ai/v1"
+api_key_env = "XAI_API_KEY"
+
+[providers.bedrock]       # Amazon Bedrock; auto-added when AWS credentials are found
+type = "bedrock"
+region = "us-east-1"      # unset = AWS_REGION, AWS_DEFAULT_REGION, ~/.aws/config
+# profile = "work"        # keys from this ~/.aws/credentials profile
+# api_key_env = "AWS_BEARER_TOKEN_BEDROCK"   # the default
 
 [models]                  # aliases; per-model overrides
 glm    = { provider = "ollama", model = "glm-5.2:cloud", num_ctx = 32768 }
@@ -802,6 +818,45 @@ enabled = true
 update_every_turns = 10    # 0 disables automatic capture (/remember still works)
 model = "scout"            # optional cheaper model for the capture pass
 ```
+
+## Amazon Bedrock
+
+Rocinante talks to Bedrock's Converse API, so any Bedrock model that
+supports Converse works, with tools, streaming and (for models that can see)
+screenshots. Name the model by its Bedrock model ID or inference profile:
+
+```sh
+rocinante --model bedrock/amazon.nova-pro-v1:0
+rocinante --model bedrock/<model ID or inference profile>   # copy it from the Bedrock console
+```
+
+Give it an alias so it shows in `/model`:
+
+```toml
+[models]
+nova = { provider = "bedrock", model = "amazon.nova-pro-v1:0" }
+```
+
+**Signing in.** Rocinante looks for credentials in this order:
+
+1. A **Bedrock API key** in `AWS_BEARER_TOKEN_BEDROCK` (made in the Bedrock
+   console under API keys).
+2. **IAM access keys** in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
+   (and `AWS_SESSION_TOKEN` for temporary keys).
+3. Access keys for the profile in `~/.aws/credentials` (or `~/.aws/config`):
+   the `profile` setting, else `AWS_PROFILE`, else `default`.
+
+Any of these is enough: the `bedrock` provider switches on by itself. Add a
+`[providers.bedrock]` section (see Configuration reference) only to pin the
+region or profile. With IAM keys Rocinante signs each request itself
+(Signature Version 4); AWS SSO and assumed roles are not supported. If you
+configure the section but no credentials are found, the provider is switched
+off with a warning at startup.
+
+**Region.** The `region` setting, else `AWS_REGION`, else
+`AWS_DEFAULT_REGION`, else the profile's `region` in `~/.aws/config`. Your
+account needs access to the model in that region (Bedrock console → Model
+access); cross-region inference profiles start with `us.`, `eu.` or `apac.`.
 
 ## Scrutiny
 

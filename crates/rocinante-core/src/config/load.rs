@@ -93,7 +93,7 @@ fn load_layered(
         .map_err(Box::new)?;
     config.untrusted_stripped = stripped;
     inject_env_providers(&mut config);
-    drop_keyless_providers(&mut config, |var| std::env::var_os(var).is_some());
+    drop_keyless_providers(&mut config, &rocinante_providers::bedrock::process_env);
     inject_local_provider(&mut config);
     if config.defaults.builtin_agents {
         inject_builtin_agents(&mut config);
@@ -392,14 +392,15 @@ fn inject_builtin_agents(config: &mut Config) {
 /// zero config: `--model anthropic/claude-opus-4-8` just resolves. A
 /// user-defined provider of the same name always wins.
 fn inject_env_providers(config: &mut Config) {
-    inject_env_providers_with(config, |var| std::env::var_os(var).is_some())
+    inject_env_providers_with(config, &rocinante_providers::bedrock::process_env)
 }
 
 /// Injection logic with the env lookup abstracted, so tests can exercise it
 /// without mutating the real environment (parallel tests race on set_var —
 /// a var removed between injection and validation panics unrelated tests).
-fn inject_env_providers_with(config: &mut Config, has_key: impl Fn(&str) -> bool) {
+fn inject_env_providers_with(config: &mut Config, env: rocinante_providers::bedrock::Env) {
     use super::schema::ProviderConfig as P;
+    use rocinante_providers::bedrock;
     let candidates = [
         (
             "anthropic",
@@ -428,19 +429,45 @@ fn inject_env_providers_with(config: &mut Config, has_key: impl Fn(&str) -> bool
                 concurrency: 4,
             },
         ),
+        // xAI's Grok models speak the OpenAI chat API.
+        (
+            "xai",
+            "XAI_API_KEY",
+            P::Openai {
+                base_url: "https://api.x.ai/v1".into(),
+                api_key_env: "XAI_API_KEY".into(),
+                concurrency: 4,
+            },
+        ),
     ];
     for (name, key_env, provider) in candidates {
-        if !config.providers.contains_key(name) && has_key(key_env) {
+        if !config.providers.contains_key(name) && env(key_env).is_some() {
             config.providers.insert(name.to_string(), provider);
         }
     }
+    // Bedrock: any AWS credentials switch it on (a Bedrock API key, IAM
+    // keys in the environment, or keys in ~/.aws/credentials).
+    if !config.providers.contains_key("bedrock")
+        && bedrock::find_credentials(env, bedrock::DEFAULT_KEY_ENV, None).is_some()
+    {
+        config.providers.insert(
+            "bedrock".to_string(),
+            P::Bedrock {
+                region: None,
+                profile: None,
+                api_key_env: bedrock::DEFAULT_KEY_ENV.into(),
+                base_url: None,
+                concurrency: 4,
+            },
+        );
+    }
 }
 
-/// Switch off API providers whose key's environment variable is not set,
-/// recording them in `keyless_providers`, so one missing key costs only
-/// that provider's models instead of stopping Rocinante. `has_key` is the
-/// env lookup, abstracted for tests.
-fn drop_keyless_providers(config: &mut Config, has_key: impl Fn(&str) -> bool) {
+/// Switch off API providers whose credentials are missing, recording why
+/// in `keyless_providers`, so one missing key costs only that provider's
+/// models instead of stopping Rocinante. `env` is the environment lookup,
+/// abstracted for tests.
+fn drop_keyless_providers(config: &mut Config, env: rocinante_providers::bedrock::Env) {
     let keyless: Vec<(String, String)> = config
         .providers
         .iter()
@@ -448,14 +475,32 @@ fn drop_keyless_providers(config: &mut Config, has_key: impl Fn(&str) -> bool) {
             ProviderConfig::Ollama { .. } | ProviderConfig::Llamacpp { .. } => None,
             ProviderConfig::Openai { api_key_env, .. }
             | ProviderConfig::Anthropic { api_key_env, .. }
-            | ProviderConfig::Gemini { api_key_env, .. } => {
-                (!has_key(api_key_env)).then(|| (name.clone(), api_key_env.clone()))
+            | ProviderConfig::Gemini { api_key_env, .. } => env(api_key_env)
+                .is_none()
+                .then(|| (name.clone(), format!("`{api_key_env}` is not set"))),
+            ProviderConfig::Bedrock {
+                api_key_env,
+                profile,
+                ..
+            } => {
+                rocinante_providers::bedrock::find_credentials(env, api_key_env, profile.as_deref())
+                    .is_none()
+                    .then(|| {
+                        (
+                            name.clone(),
+                            format!(
+                                "no AWS credentials were found (`{api_key_env}`, or \
+                         `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or keys in \
+                         `~/.aws/credentials`)"
+                            ),
+                        )
+                    })
             }
         })
         .collect();
-    for (name, var) in keyless {
+    for (name, why) in keyless {
         config.providers.remove(&name);
-        config.keyless_providers.insert(name, var);
+        config.keyless_providers.insert(name, why);
     }
 }
 
@@ -896,7 +941,7 @@ model = "qwen3:8b"
         );
         assert_eq!(
             config.keyless_providers.get("nvidia").map(String::as_str),
-            Some("ROCINANTE_TEST_SURELY_UNSET")
+            Some("`ROCINANTE_TEST_SURELY_UNSET` is not set")
         );
         let notices = config.keyless_notices();
         assert_eq!(notices.len(), 1);
@@ -910,7 +955,7 @@ model = "qwen3:8b"
         // The alias and the provider/model form both name the missing key.
         let want = Some((
             "nvidia".to_string(),
-            "ROCINANTE_TEST_SURELY_UNSET".to_string(),
+            "`ROCINANTE_TEST_SURELY_UNSET` is not set".to_string(),
         ));
         assert_eq!(config.missing_key("nemotron"), want);
         assert_eq!(config.missing_key("nvidia/nvidia/nemotron-x"), want);
@@ -932,9 +977,80 @@ model = "qwen3:8b"
                 concurrency: 4,
             },
         );
-        drop_keyless_providers(&mut config, |var| var == "NVIDIA_API_KEY");
+        let env = |var: &str| (var == "NVIDIA_API_KEY").then(|| "key".to_string());
+        drop_keyless_providers(&mut config, &env);
         assert!(config.providers.contains_key("nvidia"));
         assert!(config.keyless_providers.is_empty());
+    }
+
+    #[test]
+    fn bedrock_is_off_without_any_aws_credentials() {
+        let bedrock = || ProviderConfig::Bedrock {
+            region: Some("us-east-1".into()),
+            profile: None,
+            api_key_env: "AWS_BEARER_TOKEN_BEDROCK".into(),
+            base_url: None,
+            concurrency: 4,
+        };
+        let mut config = load_from(
+            Path::new("/nonexistent/a.toml"),
+            Path::new("/nonexistent/b.toml"),
+        )
+        .unwrap();
+        config.providers.insert("bedrock".into(), bedrock());
+        // Nothing set (no HOME either, so no ~/.aws files are read).
+        drop_keyless_providers(&mut config, &|_| None);
+        let why = &config.keyless_providers["bedrock"];
+        assert!(
+            why.contains("no AWS credentials") && why.contains("AWS_ACCESS_KEY_ID"),
+            "{why}"
+        );
+
+        // IAM keys in the environment are enough.
+        config.keyless_providers.clear();
+        config.providers.insert("bedrock".into(), bedrock());
+        let env = |var: &str| {
+            matches!(var, "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY").then(|| "x".to_string())
+        };
+        drop_keyless_providers(&mut config, &env);
+        assert!(config.providers.contains_key("bedrock"));
+    }
+
+    #[test]
+    fn grok_and_bedrock_keys_add_their_providers() {
+        let mut config = load_from(
+            Path::new("/nonexistent/a.toml"),
+            Path::new("/nonexistent/b.toml"),
+        )
+        .unwrap();
+        config.providers.remove("xai");
+        config.providers.remove("bedrock");
+        let env = |v: &str| {
+            matches!(v, "XAI_API_KEY" | "AWS_BEARER_TOKEN_BEDROCK").then(|| "k".to_string())
+        };
+        inject_env_providers_with(&mut config, &env);
+        match config.providers.get("xai") {
+            Some(ProviderConfig::Openai { base_url, .. }) => {
+                assert_eq!(base_url, "https://api.x.ai/v1")
+            }
+            other => panic!("expected the xai provider, got {other:?}"),
+        }
+        assert!(matches!(
+            config.providers.get("bedrock"),
+            Some(ProviderConfig::Bedrock { .. })
+        ));
+
+        // IAM access keys alone switch Bedrock on too; nothing at all
+        // (and no HOME, so no ~/.aws files) leaves it off.
+        config.providers.remove("bedrock");
+        let env = |v: &str| {
+            matches!(v, "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY").then(|| "k".to_string())
+        };
+        inject_env_providers_with(&mut config, &env);
+        assert!(config.providers.contains_key("bedrock"));
+        config.providers.remove("bedrock");
+        inject_env_providers_with(&mut config, &|_| None);
+        assert!(!config.providers.contains_key("bedrock"));
     }
 
     #[test]
@@ -952,7 +1068,7 @@ model = "qwen3:8b"
         // Key present → provider injected.
         let mut config = base("");
         config.providers.remove("gemini"); // ignore any ambient real key
-        inject_env_providers_with(&mut config, |v| v == "GEMINI_API_KEY");
+        inject_env_providers_with(&mut config, &|v| (v == "GEMINI_API_KEY").then(String::new));
         assert!(
             matches!(
                 config.providers.get("gemini"),
@@ -965,7 +1081,7 @@ model = "qwen3:8b"
         let mut config = base(
             "[providers.gemini]\ntype = \"gemini\"\nbase_url = \"http://proxy.local\"\napi_key_env = \"PATH\"\n",
         );
-        inject_env_providers_with(&mut config, |v| v == "GEMINI_API_KEY");
+        inject_env_providers_with(&mut config, &|v| (v == "GEMINI_API_KEY").then(String::new));
         match config.providers.get("gemini") {
             Some(ProviderConfig::Gemini { base_url, .. }) => {
                 assert_eq!(base_url, "http://proxy.local")
@@ -976,7 +1092,7 @@ model = "qwen3:8b"
         // No key → not injected.
         let mut config = base("");
         config.providers.remove("gemini");
-        inject_env_providers_with(&mut config, |_| false);
+        inject_env_providers_with(&mut config, &|_| None);
         assert!(
             !config.providers.contains_key("gemini"),
             "gemini should not be injected without its key"

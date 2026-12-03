@@ -5,6 +5,7 @@
 //! [`ChatDelta`]s and never sees provider wire formats.
 
 pub mod anthropic;
+pub mod bedrock;
 pub mod gemini;
 pub mod ollama;
 pub mod openai_compat;

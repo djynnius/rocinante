@@ -1,6 +1,6 @@
 ---
 name: rocinante-config
-description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
+description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini, bedrock, xai/Grok), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
 ---
 
 # Rocinante configuration
@@ -76,6 +76,26 @@ type = "FILL_IN_TYPE"                  # "anthropic" | "openai" | "gemini"
 api_key_env = "FILL_IN_ENV_VAR_NAME"   # the NAME of an environment variable, e.g. "ANTHROPIC_API_KEY"
 # openai type also takes: base_url = "https://FILL_IN/v1"
 ```
+
+**Provider — xAI Grok** (only needed to change it: setting `XAI_API_KEY` adds it by itself):
+
+```toml
+[providers.xai]
+type = "openai"
+base_url = "https://api.x.ai/v1"
+api_key_env = "XAI_API_KEY"
+```
+
+**Provider — Amazon Bedrock** (added by itself when AWS credentials exist; add this section only to set the region or the profile):
+
+```toml
+[providers.bedrock]
+type = "bedrock"
+region = "FILL_IN_REGION"      # e.g. "us-east-1"
+# profile = "FILL_IN_PROFILE"  # optional: keys from this ~/.aws/credentials profile
+```
+
+Bedrock models are Bedrock model IDs: `model = "us.anthropic.FILL_IN"` or `model = "amazon.nova-pro-v1:0"`, with `provider = "bedrock"`. NEVER write AWS keys into this file.
 
 **Subagent profile**:
 
@@ -173,7 +193,7 @@ cloud_concurrency = FILL_IN_NUMBER   # concurrent :cloud requests
 # max_loaded_models = "auto"         # or a number: local models resident at once
 ```
 
-For a cloud provider (openai, anthropic, gemini) the key is `concurrency = FILL_IN_NUMBER` inside its `[providers.NAME]` section.
+For a cloud provider (openai, anthropic, gemini, bedrock) the key is `concurrency = FILL_IN_NUMBER` inside its `[providers.NAME]` section.
 
 **Crew** (persistent subagents):
 
