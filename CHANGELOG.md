@@ -4,6 +4,23 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.6.2] — 2026-12-03
+
+A missing API key no longer stops Rocinante from starting.
+
+### Fixed
+- **A provider whose API key isn't set is switched off, not fatal.** A
+  cloud provider in your config (for example NVIDIA through
+  `[providers.nvidia]`) whose `api_key_env` variable isn't set used to stop
+  Rocinante with "provider `nvidia` needs environment variable
+  `NVIDIA_API_KEY`". Now Rocinante starts, says which key is missing and
+  which models are off, and leaves those models out of the picker and
+  `/model`. Choosing one anyway names the missing key; a remembered model
+  on that provider sends you to the picker.
+- **Startup warnings keep their underscores.** Names like
+  `NVIDIA_API_KEY` and `local_model_dir` showed as `NVIDIAAPIKEY` and
+  `localmodeldir` in the full-screen view.
+
 ## [1.6.1] — 2026-11-28
 
 Rocinante on Windows no longer needs the Visual C++ Redistributable.
