@@ -4,6 +4,17 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.7.1] — 2026-12-03
+
+Quitting after using a local model no longer crashes on macOS.
+
+### Fixed
+- **No crash report when you quit after using a local model.** On macOS,
+  quitting Rocinante after a local (llama.cpp) model had run printed
+  `GGML_ASSERT([rsets->data count] == 0) failed` and a backtrace, and
+  ended with "abort". The model was still on the GPU when Rocinante
+  exited; it is now freed first.
+
 ## [1.7.0] — 2026-12-03
 
 Amazon Bedrock and xAI's Grok join the cloud providers.
