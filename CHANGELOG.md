@@ -4,6 +4,31 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.7.0] — 2026-12-03
+
+Amazon Bedrock and xAI's Grok join the cloud providers.
+
+### Added
+- **Amazon Bedrock.** Any model on Bedrock's Converse API works, by its
+  model ID or inference profile: `rocinante --model
+  bedrock/amazon.nova-pro-v1:0`. Replies stream, tools work, and the
+  models that can see (Claude, Nova except Micro, Llama 3.2 Vision,
+  Llama 4, Pixtral) get screenshots. Rocinante signs in with a Bedrock API
+  key in `AWS_BEARER_TOKEN_BEDROCK`, or with IAM access keys from the
+  environment or `~/.aws/credentials`, and switches the `bedrock` provider
+  on by itself when it finds any of them. The region comes from
+  `AWS_REGION`, `AWS_DEFAULT_REGION`, `~/.aws/config`, or `region` in a
+  `[providers.bedrock]` section. AWS SSO and assumed roles are not
+  supported. See "Amazon Bedrock" in the guide.
+- **Grok.** Setting `XAI_API_KEY` adds an `xai` provider (xAI's
+  OpenAI-compatible API), so `rocinante --model xai/<model>` works with no
+  config.
+
+### Changed
+- **An API key variable that is set but empty counts as not set**, so its
+  provider is switched off with a warning instead of failing on its first
+  request.
+
 ## [1.6.2] — 2026-12-03
 
 A missing API key no longer stops Rocinante from starting.
