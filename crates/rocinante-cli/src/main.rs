@@ -82,6 +82,12 @@ async fn main() -> anyhow::Result<()> {
 
     let cwd = std::env::current_dir().context("cannot determine current directory")?;
     let config = config::load(&cwd)?;
+    // Interactive sessions show these as startup notices (setup::build).
+    if cli.command.is_some() {
+        for notice in config.keyless_notices() {
+            eprintln!("warning: {notice}");
+        }
+    }
 
     match cli.command {
         None => {
@@ -154,6 +160,9 @@ fn startup_picker(use_tui: bool, no_tui: bool) -> Picker {
 ///    this machine when Ollama is down), remember the choice.
 /// 5. else → a clear guidance error (no hardcoded default).
 ///
+/// Interactively, a remembered or default model whose provider is off for a
+/// missing API key counts as no choice, so the picker offers another.
+///
 /// `main` — the alias Rocinante used to build in — counts as no choice
 /// unless the config still defines it.
 async fn resolve_startup_model(
@@ -165,7 +174,15 @@ async fn resolve_startup_model(
         state::save_last_model(m);
         return Ok(m.to_string());
     }
-    let chosen = |m: &str| !m.trim().is_empty() && !config.is_retired_main(m);
+    // A remembered model whose provider is off (its API key isn't set) is
+    // passed over when we can ask for another; without a picker it is kept,
+    // so the error names the missing key.
+    let can_pick = !matches!(picker, Picker::None);
+    let chosen = |m: &str| {
+        !m.trim().is_empty()
+            && !config.is_retired_main(m)
+            && (!can_pick || config.missing_key(m).is_none())
+    };
     if let Some(m) = state::load().last_model.filter(|m| chosen(m)) {
         return Ok(m);
     }

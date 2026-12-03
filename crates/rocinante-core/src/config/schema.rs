@@ -54,6 +54,11 @@ pub struct Config {
     /// tell the user what was ignored and suggest `/trust`.
     #[serde(skip)]
     pub untrusted_stripped: Vec<String>,
+    /// API providers switched off at load because their key's environment
+    /// variable is not set: provider name -> variable. Their models are
+    /// left out of model lists and fail to resolve with a clear error.
+    #[serde(skip)]
+    pub keyless_providers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -755,6 +760,41 @@ impl Config {
         name.trim() == "main" && !self.models.contains_key("main")
     }
 
+    /// `(provider, variable)` when `name` is a model on a provider that is
+    /// off because its API key's environment variable is not set.
+    pub fn missing_key(&self, name: &str) -> Option<(String, String)> {
+        let provider = self.resolve_model(name)?.provider;
+        let var = self.keyless_providers.get(&provider)?.clone();
+        Some((provider, var))
+    }
+
+    /// One startup warning per provider switched off for a missing key.
+    pub fn keyless_notices(&self) -> Vec<String> {
+        self.keyless_providers
+            .iter()
+            .map(|(provider, var)| {
+                let models: Vec<&str> = self
+                    .models
+                    .iter()
+                    .filter(|(_, m)| &m.provider == provider)
+                    .map(|(alias, _)| alias.as_str())
+                    .collect();
+                let models = if models.is_empty() {
+                    String::new()
+                } else {
+                    let models: Vec<String> = models.iter().map(|m| format!("`{m}`")).collect();
+                    format!(" (models: {})", models.join(", "))
+                };
+                // Code quotes keep the underscores when the TUI renders
+                // the notice as Markdown.
+                format!(
+                    "`{var}` is not set, so the `{provider}` provider is off{models}. \
+                     Set it and restart Rocinante to use it."
+                )
+            })
+            .collect()
+    }
+
     /// Resolve a model alias to its config, falling back to treating the
     /// name as "provider/model" or a bare Ollama model name.
     pub fn resolve_model(&self, alias: &str) -> Option<ModelConfig> {
@@ -762,7 +802,8 @@ impl Config {
             return Some(m.clone());
         }
         if let Some((provider, model)) = alias.split_once('/')
-            && self.providers.contains_key(provider)
+            && (self.providers.contains_key(provider)
+                || self.keyless_providers.contains_key(provider))
         {
             return Some(ModelConfig {
                 provider: provider.into(),

@@ -16,6 +16,10 @@ pub enum FactoryError {
     UnknownProvider(String),
     #[error("environment variable `{0}` is not set")]
     MissingKey(String),
+    #[error(
+        "`{var}` is not set, so the `{provider}` provider is off; set it and restart Rocinante"
+    )]
+    KeylessProvider { provider: String, var: String },
     #[error("{0}")]
     LocalModel(String),
     #[error(
@@ -34,10 +38,15 @@ pub fn resolve(config: &Config, alias: &str) -> Result<ResolvedModel, FactoryErr
     let mut model = config
         .resolve_model(alias)
         .ok_or_else(|| FactoryError::UnknownModel(alias.into()))?;
-    let provider_config = config
-        .providers
-        .get(&model.provider)
-        .ok_or_else(|| FactoryError::UnknownProvider(model.provider.clone()))?;
+    let provider_config = config.providers.get(&model.provider).ok_or_else(|| {
+        match config.keyless_providers.get(&model.provider) {
+            Some(var) => FactoryError::KeylessProvider {
+                provider: model.provider.clone(),
+                var: var.clone(),
+            },
+            None => FactoryError::UnknownProvider(model.provider.clone()),
+        }
+    })?;
 
     let key = |var: &str| std::env::var(var).map_err(|_| FactoryError::MissingKey(var.to_string()));
 
@@ -364,10 +373,15 @@ fn parse_billions(s: &str) -> Option<f64> {
 }
 
 pub async fn catalog(config: &Config) -> ModelCatalog {
-    let mut entries: Vec<String> = config.models.keys().cloned().collect();
-    let mut info: Vec<ModelInfo> = config
-        .models
-        .iter()
+    // Aliases on a provider that is off for a missing key aren't offered.
+    let usable = || {
+        config
+            .models
+            .iter()
+            .filter(|(_, m)| !config.keyless_providers.contains_key(&m.provider))
+    };
+    let mut entries: Vec<String> = usable().map(|(alias, _)| alias.clone()).collect();
+    let mut info: Vec<ModelInfo> = usable()
         .map(|(alias, m)| ModelInfo {
             name: alias.clone(),
             origin: ModelOrigin::Alias {

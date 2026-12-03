@@ -141,7 +141,8 @@ pub async fn choices(config: &Config) -> Choices {
             Some(ProviderConfig::Ollama { .. })
         );
         let local = lm::llama_providers(config).contains(&m.provider.as_str());
-        if needs_ollama || (local && !EMBEDDED_LLAMA) {
+        let keyless = config.keyless_providers.contains_key(&m.provider);
+        if needs_ollama || keyless || (local && !EMBEDDED_LLAMA) {
             continue;
         }
         // GGUF rows already carry their alias.

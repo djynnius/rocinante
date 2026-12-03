@@ -333,7 +333,8 @@ pub async fn build(
     if let Some(crew) = &crew {
         agent = agent.with_crew(Arc::clone(crew));
     }
-    let mut notices = Vec::new();
+    // Providers switched off because their API key isn't set.
+    let mut notices = config.keyless_notices();
     // A one-shot aux prompt (brainbox/lessons/verifier) is ≤ ~6k tokens, so
     // an 8k window fits with room while shrinking the KV allocation 4×.
     const AUX_NUM_CTX: u32 = 8192;
@@ -487,7 +488,13 @@ pub async fn build(
     let trust_notice = (!config.untrusted_stripped.is_empty()).then(|| {
         format!(
             "this project's config set {} — ignored because the project isn't trusted. Run /trust to allow them (restart after).",
-            config.untrusted_stripped.join(", ")
+            // Code quotes keep keys like `local_model_dir` intact in Markdown.
+            config
+                .untrusted_stripped
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     });
     // Snapshot the project's files+dirs once for the TUI `@` autocomplete

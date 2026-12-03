@@ -11,8 +11,6 @@ use super::schema::{AgentProfileConfig, Config, ProviderConfig};
 pub enum ConfigError {
     #[error("config error: {0}")]
     Figment(#[from] Box<figment::Error>),
-    #[error("provider `{provider}` needs environment variable `{var}` (not set)")]
-    MissingApiKey { provider: String, var: String },
     #[error("default model alias `{0}` is not defined in [models]")]
     UnknownDefaultModel(String),
     #[error("mcp server `{0}` must set exactly one of `command` (stdio) or `url` (http)")]
@@ -95,6 +93,7 @@ fn load_layered(
         .map_err(Box::new)?;
     config.untrusted_stripped = stripped;
     inject_env_providers(&mut config);
+    drop_keyless_providers(&mut config, |var| std::env::var_os(var).is_some());
     inject_local_provider(&mut config);
     if config.defaults.builtin_agents {
         inject_builtin_agents(&mut config);
@@ -437,23 +436,30 @@ fn inject_env_providers_with(config: &mut Config, has_key: impl Fn(&str) -> bool
     }
 }
 
-fn validate(config: &Config) -> Result<(), ConfigError> {
-    for (name, provider) in &config.providers {
-        let key_env = match provider {
+/// Switch off API providers whose key's environment variable is not set,
+/// recording them in `keyless_providers`, so one missing key costs only
+/// that provider's models instead of stopping Rocinante. `has_key` is the
+/// env lookup, abstracted for tests.
+fn drop_keyless_providers(config: &mut Config, has_key: impl Fn(&str) -> bool) {
+    let keyless: Vec<(String, String)> = config
+        .providers
+        .iter()
+        .filter_map(|(name, provider)| match provider {
             ProviderConfig::Ollama { .. } | ProviderConfig::Llamacpp { .. } => None,
             ProviderConfig::Openai { api_key_env, .. }
             | ProviderConfig::Anthropic { api_key_env, .. }
-            | ProviderConfig::Gemini { api_key_env, .. } => Some(api_key_env),
-        };
-        if let Some(var) = key_env
-            && std::env::var_os(var).is_none()
-        {
-            return Err(ConfigError::MissingApiKey {
-                provider: name.clone(),
-                var: var.clone(),
-            });
-        }
+            | ProviderConfig::Gemini { api_key_env, .. } => {
+                (!has_key(api_key_env)).then(|| (name.clone(), api_key_env.clone()))
+            }
+        })
+        .collect();
+    for (name, var) in keyless {
+        config.providers.remove(&name);
+        config.keyless_providers.insert(name, var);
     }
+}
+
+fn validate(config: &Config) -> Result<(), ConfigError> {
     // The startup model is chosen at runtime (flag / remembered / config /
     // picker), so `defaults.model` does not have to resolve here.
     for (name, server) in &config.mcp {
@@ -871,19 +877,64 @@ model = "qwen3:8b"
     }
 
     #[test]
-    fn missing_api_key_is_a_clear_error() {
+    fn a_missing_api_key_switches_off_only_that_provider() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project.toml");
         std::fs::write(
             &project,
-            "[providers.anthropic]\ntype = \"anthropic\"\napi_key_env = \"ROCINANTE_TEST_SURELY_UNSET\"\n",
+            "[providers.nvidia]\ntype = \"openai\"\nbase_url = \"https://example.invalid/v1\"\n\
+             api_key_env = \"ROCINANTE_TEST_SURELY_UNSET\"\n\
+             [models]\nnemotron = { provider = \"nvidia\", model = \"nvidia/nemotron-x\" }\n",
         )
         .unwrap();
-        let err = load_from(Path::new("/nonexistent/a.toml"), &project).unwrap_err();
+        let config = load_from(Path::new("/nonexistent/a.toml"), &project)
+            .expect("a missing key no longer stops the load");
+        assert!(!config.providers.contains_key("nvidia"));
         assert!(
-            matches!(err, ConfigError::MissingApiKey { .. }),
-            "got: {err}"
+            config.providers.contains_key("ollama"),
+            "the rest still loads"
         );
+        assert_eq!(
+            config.keyless_providers.get("nvidia").map(String::as_str),
+            Some("ROCINANTE_TEST_SURELY_UNSET")
+        );
+        let notices = config.keyless_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].contains("ROCINANTE_TEST_SURELY_UNSET")
+                && notices[0].contains("`nvidia`")
+                && notices[0].contains("models: `nemotron`"),
+            "{}",
+            notices[0]
+        );
+        // The alias and the provider/model form both name the missing key.
+        let want = Some((
+            "nvidia".to_string(),
+            "ROCINANTE_TEST_SURELY_UNSET".to_string(),
+        ));
+        assert_eq!(config.missing_key("nemotron"), want);
+        assert_eq!(config.missing_key("nvidia/nvidia/nemotron-x"), want);
+        assert_eq!(config.missing_key("qwen3:8b"), None);
+    }
+
+    #[test]
+    fn providers_with_keys_stay() {
+        let mut config = load_from(
+            Path::new("/nonexistent/a.toml"),
+            Path::new("/nonexistent/b.toml"),
+        )
+        .unwrap();
+        config.providers.insert(
+            "nvidia".into(),
+            ProviderConfig::Openai {
+                base_url: "https://example.invalid/v1".into(),
+                api_key_env: "NVIDIA_API_KEY".into(),
+                concurrency: 4,
+            },
+        );
+        drop_keyless_providers(&mut config, |var| var == "NVIDIA_API_KEY");
+        assert!(config.providers.contains_key("nvidia"));
+        assert!(config.keyless_providers.is_empty());
     }
 
     #[test]

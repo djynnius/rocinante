@@ -418,7 +418,7 @@ concurrency = 4           # concurrent requests to this provider
 [providers.openrouter]    # any OpenAI-compatible endpoint
 type = "openai"
 base_url = "https://openrouter.ai/api/v1"
-api_key_env = "OPENROUTER_API_KEY"
+api_key_env = "OPENROUTER_API_KEY"  # not set → this provider is off, with a warning
 
 [models]                  # aliases; per-model overrides
 glm    = { provider = "ollama", model = "glm-5.2:cloud", num_ctx = 32768 }
