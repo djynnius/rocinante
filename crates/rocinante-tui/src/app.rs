@@ -17,6 +17,7 @@ use rocinante_core::agent::events::{
 };
 use rocinante_core::config::{AnswerScrutiny, Mode, ScrutinyShow};
 use rocinante_core::interval;
+use rocinante_core::wake::{self, WakeWord};
 use rocinante_providers::Effort;
 
 // The markdown renderer lives in its own file. Declared here (rather than in
@@ -121,6 +122,126 @@ pub enum TalkCmd {
     Aloud(bool),
     /// Stop the reply being read out (Esc, or typing a new message).
     Hush,
+    /// `/talk voices`: list the voices replies can be read in.
+    ListVoices,
+    /// `/talk voice <name>`: read replies in this voice from now on (saved
+    /// to the config), and say a line in it.
+    Voice(String),
+    /// The short "I'm listening" chime (the wake word was heard).
+    Chime,
+    /// Say this line now, apart from the reply ("one moment…").
+    Say(String),
+    /// `/talk wake <word>` started: favour the word while learning it.
+    Learning(String),
+    /// Use and save this wake word ("" = none) and its learnt spellings.
+    SaveWake {
+        word: String,
+        aliases: Vec<String>,
+    },
+}
+
+/// Quiet after a spoken message before "let me think about that".
+pub const HINT_AFTER: Duration = Duration::from_millis(2500);
+/// Quiet in a long turn (nothing said, nothing playing) before "still
+/// working on it", once per turn.
+pub const STILL_AFTER: Duration = Duration::from_secs(30);
+
+const THINKING_LINES: &[&str] = &[
+    "Hmm, let me think about that for a moment.",
+    "Give me a moment to think about that.",
+    "Hmm, one moment.",
+    "Let me think about that.",
+];
+const LOOKING_LINES: &[&str] = &[
+    "Give me a moment, let me look into that.",
+    "Let me look into that for a moment.",
+    "One moment, I'm looking into it.",
+    "Give me a moment, let me research that.",
+];
+const STILL_LINES: &[&str] = &[
+    "Still working on it.",
+    "Still on it, bear with me.",
+    "I'm still working on it.",
+];
+
+/// One of `lines`, varied from turn to turn.
+fn any_line(lines: &[&str]) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    lines[nanos as usize / 1000 % lines.len()].to_string()
+}
+
+/// A turn started by speech, for the spoken "one moment" lines.
+#[derive(Debug, Clone)]
+struct SpokenTurn {
+    /// The turn has started (until then it is loading or waiting).
+    started: bool,
+    sent_at: Instant,
+    /// Since when nothing has been said or played.
+    quiet_since: Instant,
+    /// Reply text has arrived (the speaker has words to say).
+    replied: bool,
+    hinted: bool,
+    stilled: bool,
+}
+
+impl SpokenTurn {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: false,
+            sent_at: now,
+            quiet_since: now,
+            replied: false,
+            hinted: false,
+            stilled: false,
+        }
+    }
+}
+
+/// What a tool call is doing, said aloud: "reading app.rs".
+fn activity(name: &str, summary: &str) -> String {
+    let file = || {
+        let arg = summary.split_once(": ").map_or(summary, |(_, a)| a);
+        arg.split_whitespace()
+            .find(|t| t.contains('/') || t.contains('.'))
+            .map(|t| {
+                t.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '_')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(t)
+                    .to_string()
+            })
+            .filter(|f| !f.is_empty())
+    };
+    match name {
+        "read" => match file() {
+            Some(f) => format!("reading {f}"),
+            None => "reading a file".into(),
+        },
+        "edit" | "write" | "multi_edit" | "apply_patch" => match file() {
+            Some(f) => format!("editing {f}"),
+            None => "editing a file".into(),
+        },
+        "grep" | "glob" | "ls" | "lsp" => "searching the code".into(),
+        "bash" => "running a command".into(),
+        "browser" => "looking at the page".into(),
+        "web_fetch" | "web_search" | "fetch" | "websearch" => "reading up on the web".into(),
+        "task" => "waiting on a crew member".into(),
+        _ => format!("using the {} tool", name.replace('_', " ")),
+    }
+}
+
+/// How many times `/talk wake <word>` asks you to say the word.
+pub const WAKE_TAKES: usize = 3;
+
+/// `/talk wake <word>` in progress: what whisper wrote each time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Learning {
+    pub word: String,
+    pub heard: Vec<String>,
 }
 
 /// What `/talk` is doing, for the status line.
@@ -142,6 +263,41 @@ pub struct VoiceView {
     pub aloud: bool,
     /// A reply is being read out right now.
     pub speaking: bool,
+    /// The word that opens a conversation (`None`: everything heard is
+    /// sent).
+    pub wake: Option<WakeWord>,
+    /// The wake word was heard and the conversation is open.
+    pub awake: bool,
+    /// Quiet (no speech, no turn, no reply aloud) that closes it again.
+    pub awake_for: Duration,
+    /// When something last happened in the conversation.
+    pub last_active: Instant,
+    /// `/talk wake <word>` in progress.
+    pub learning: Option<Learning>,
+    /// Say "one moment" lines while a spoken turn is thinking.
+    pub fillers: bool,
+}
+
+impl VoiceView {
+    pub fn new(name: Option<String>, state: VoiceState) -> Self {
+        Self {
+            name,
+            state,
+            aloud: false,
+            speaking: false,
+            wake: None,
+            awake: true,
+            awake_for: Duration::from_secs(30),
+            last_active: Instant::now(),
+            learning: None,
+            fillers: true,
+        }
+    }
+
+    /// Waiting for the wake word before anything heard is sent.
+    pub fn asleep(&self) -> bool {
+        self.wake.is_some() && !self.awake
+    }
 }
 
 /// Reports from the voice pipeline (the event loop's listener).
@@ -153,10 +309,15 @@ pub enum VoiceMsg {
     /// A line for the transcript during setup.
     Notice(String),
     /// Listening on this microphone; replies are read aloud through
-    /// `speakers` when there are any.
+    /// `speakers` when there are any. `wake` opens a conversation, which
+    /// closes after `awake_secs` of quiet.
     Ready {
         mic: String,
         speakers: Option<String>,
+        wake: Option<WakeWord>,
+        awake_secs: u32,
+        /// `[voice] fillers`: "one moment" lines while a turn thinks.
+        fillers: bool,
     },
     /// A reply started playing / finished (the mic pauses meanwhile).
     Speaking,
@@ -164,6 +325,9 @@ pub enum VoiceMsg {
     Hearing,
     Transcribing,
     Heard(String),
+    /// Words caught while a reply was read aloud (mostly its own echo):
+    /// the wake word among them interrupts the reply.
+    HeardOverReply(String),
     /// Speech-like sound with no words in it.
     Ignored,
     /// The microphone sends pure digital silence.
@@ -640,6 +804,10 @@ pub struct App {
     pub voice: Option<VoiceView>,
     /// Speech heard while a turn ran; sent together once it finishes.
     voice_queue: Vec<String>,
+    /// A spoken message's turn, for the "one moment" lines.
+    spoken_turn: Option<SpokenTurn>,
+    /// The tool the running turn is in, as words ("reading app.rs").
+    activity: Option<String>,
     pub dirty: bool,
 }
 
@@ -695,6 +863,8 @@ impl App {
             pending_after_answer: Vec::new(),
             voice: None,
             voice_queue: Vec::new(),
+            spoken_turn: None,
+            activity: None,
             dirty: true,
         }
     }
@@ -919,6 +1089,10 @@ impl App {
                     self.spinner = self.spinner.wrapping_add(1);
                     self.dirty = true;
                 }
+                self.close_quiet_conversation();
+                if let Some(effects) = self.thinking_line() {
+                    return effects;
+                }
                 if let Some(t) = self.last_ctrl_c
                     && t.elapsed() >= QUIT_WINDOW
                 {
@@ -950,8 +1124,23 @@ impl App {
         }
     }
 
-    /// `/talk` (toggle), `/talk off`, `/talk <name>`.
+    /// `/talk` (toggle), `/talk off`, `/talk <name>`, `/talk voices`,
+    /// `/talk voice <name>`, `/talk wake [word|off]`.
     fn on_talk_command(&mut self, arg: &str) -> Vec<Effect> {
+        let (verb, rest) = arg.split_once(' ').unwrap_or((arg, ""));
+        match verb {
+            "voices" if rest.is_empty() => return vec![Effect::Talk(TalkCmd::ListVoices)],
+            "voice" => {
+                let name = rest.trim();
+                if name.is_empty() {
+                    self.push_notice("`/talk voice <name>` — `/talk voices` lists them");
+                    return vec![];
+                }
+                return vec![Effect::Talk(TalkCmd::Voice(name.to_string()))];
+            }
+            "wake" => return self.on_wake_command(rest.trim()),
+            _ => {}
+        }
         match arg {
             "" if self.voice.is_some() => self.stop_talking(),
             "" => self.start_talking(None),
@@ -999,13 +1188,98 @@ impl App {
         }
     }
 
+    /// `/talk wake` (show), `/talk wake off`, `/talk wake <word>` (learn).
+    fn on_wake_command(&mut self, arg: &str) -> Vec<Effect> {
+        match arg {
+            "" => {
+                let text = match &self.voice {
+                    Some(v) => match &v.wake {
+                        Some(w) => format!(
+                            "🎙 the wake word is “{}”: say it to start talking. \
+                             `/talk wake <word>` teaches a new one; `/talk wake off` turns it off.",
+                            w.word()
+                        ),
+                        None => "🎙 no wake word: everything heard is sent. \
+                                 `/talk wake Roci` turns it on."
+                            .into(),
+                    },
+                    None => "🎙 the wake word applies while /talk is on — start it with `/talk`; \
+                             `/talk wake <word>` (with /talk on) teaches a new one."
+                        .into(),
+                };
+                self.push_notice(text);
+                vec![]
+            }
+            "off" => {
+                if let Some(v) = &mut self.voice {
+                    v.wake = None;
+                    v.awake = true;
+                    v.learning = None;
+                }
+                self.push_notice(
+                    "🎙 wake word off: everything heard is sent — `/talk wake Roci` turns it back on",
+                );
+                vec![Effect::Talk(TalkCmd::SaveWake {
+                    word: String::new(),
+                    aliases: Vec::new(),
+                })]
+            }
+            word => {
+                if let Err(e) = wake_word_ok(word) {
+                    self.cells.push(Cell::Error(e));
+                    self.dirty = true;
+                    return vec![];
+                }
+                let ready = self
+                    .voice
+                    .as_ref()
+                    .is_some_and(|v| !matches!(v.state, VoiceState::Starting(_)));
+                if !ready {
+                    self.push_notice(
+                        "🎙 learning a wake word needs the microphone: start `/talk`, then \
+                         `/talk wake <word>`",
+                    );
+                    return vec![];
+                }
+                if let Some(v) = &mut self.voice {
+                    v.learning = Some(Learning {
+                        word: word.to_string(),
+                        heard: Vec::new(),
+                    });
+                }
+                self.push_notice(format!(
+                    "🎙 say “{word}” {WAKE_TAKES} times, pausing after each one"
+                ));
+                vec![Effect::Talk(TalkCmd::Learning(word.to_string()))]
+            }
+        }
+    }
+
+    /// Close an open conversation after enough quiet: the wake word is
+    /// needed again.
+    fn close_quiet_conversation(&mut self) {
+        let running = self.running;
+        let Some(v) = &mut self.voice else { return };
+        if v.wake.is_none() || !v.awake {
+            return;
+        }
+        let busy = running
+            || v.speaking
+            || v.learning.is_some()
+            || !matches!(v.state, VoiceState::Listening);
+        if busy {
+            v.last_active = Instant::now();
+        } else if v.last_active.elapsed() >= v.awake_for {
+            v.awake = false;
+            self.dirty = true;
+        }
+    }
+
     fn start_talking(&mut self, name: Option<String>) -> Vec<Effect> {
-        self.voice = Some(VoiceView {
-            name: name.clone(),
-            state: VoiceState::Starting("checking the microphone".into()),
-            aloud: false,
-            speaking: false,
-        });
+        self.voice = Some(VoiceView::new(
+            name.clone(),
+            VoiceState::Starting("checking the microphone".into()),
+        ));
         self.dirty = true;
         vec![Effect::Talk(TalkCmd::Start(name))]
     }
@@ -1031,7 +1305,13 @@ impl App {
         match msg {
             VoiceMsg::Progress(text) => set(self, VoiceState::Starting(text)),
             VoiceMsg::Notice(text) => self.push_notice(text),
-            VoiceMsg::Ready { mic, speakers } => {
+            VoiceMsg::Ready {
+                mic,
+                speakers,
+                wake,
+                awake_secs,
+                fillers,
+            } => {
                 set(self, VoiceState::Listening);
                 let with = self
                     .voice
@@ -1039,35 +1319,69 @@ impl App {
                     .and_then(|v| v.name.as_deref())
                     .map(|n| format!(" for {n}"))
                     .unwrap_or_default();
+                let word = wake.as_ref().map(|w| w.word().to_string());
                 if let Some(v) = &mut self.voice {
                     v.aloud = speakers.is_some();
+                    v.awake = wake.is_none();
+                    v.wake = wake;
+                    v.awake_for = Duration::from_secs(awake_secs.max(5).into());
+                    v.last_active = Instant::now();
+                    v.fillers = fillers;
                 }
-                let replies = match &speakers {
-                    Some(out) => format!(
+                let replies = match (&speakers, &word) {
+                    (Some(out), Some(w)) => format!(
+                        "Replies are read aloud on {out}: say “{w}” to interrupt one (or press \
+                         Esc); `/talk quiet` stops them."
+                    ),
+                    (Some(out), None) => format!(
                         "Replies are read aloud on {out} (Esc stops one; `/talk quiet` stops them)."
                     ),
-                    None => "Replies stay on screen.".into(),
+                    (None, _) => "Replies stay on screen.".into(),
+                };
+                let how = match &word {
+                    Some(w) => format!(
+                        "say “{w}” to start, then just talk — a short pause sends it, and it keeps \
+                         listening until {awake_secs} s of quiet."
+                    ),
+                    None => "just talk; a short pause sends it.".into(),
                 };
                 self.push_notice(format!(
-                    "🎙 listening{with} on {mic} — just talk; a short pause sends it. {replies} \
-                     /talk stops."
+                    "🎙 listening{with} on {mic} — {how} {replies} /talk stops."
                 ));
             }
             VoiceMsg::Speaking => {
                 if let Some(v) = &mut self.voice {
                     v.speaking = true;
+                    v.last_active = Instant::now();
                 }
             }
             VoiceMsg::SpeechDone => {
                 if let Some(v) = &mut self.voice {
                     v.speaking = false;
+                    v.last_active = Instant::now();
+                }
+                if let Some(t) = &mut self.spoken_turn {
+                    t.quiet_since = Instant::now();
                 }
             }
+            VoiceMsg::HeardOverReply(text) => return self.interrupt_on_wake_word(&text),
             VoiceMsg::Hearing => set(self, VoiceState::Hearing),
             VoiceMsg::Transcribing => set(self, VoiceState::Transcribing),
             VoiceMsg::Ignored => set(self, VoiceState::Listening),
             VoiceMsg::Heard(text) => {
                 set(self, VoiceState::Listening);
+                if let Some(effects) = self.learn_wake_word(&text) {
+                    return effects;
+                }
+                let text = match self.through_wake_word(text) {
+                    Gate::Send(text) => text,
+                    Gate::Woke => return vec![Effect::Talk(TalkCmd::Chime)],
+                    Gate::Drop => return vec![],
+                };
+                if (self.running || !self.permissions.is_empty()) && wake::is_status_question(&text)
+                {
+                    return self.answer_status(&text);
+                }
                 if self.running || !self.permissions.is_empty() {
                     self.voice_queue.push(text.clone());
                     self.push_notice(format!("🎙 heard, sent when this turn finishes: {text}"));
@@ -1089,6 +1403,88 @@ impl App {
         vec![]
     }
 
+    /// What to do with words heard, given the wake word.
+    fn through_wake_word(&mut self, text: String) -> Gate {
+        let Some(v) = &mut self.voice else {
+            return Gate::Drop;
+        };
+        let Some(wake) = &v.wake else {
+            return Gate::Send(text);
+        };
+        match wake.strip(&text) {
+            Some(rest) => {
+                v.awake = true;
+                v.last_active = Instant::now();
+                if rest.is_empty() {
+                    Gate::Woke
+                } else {
+                    Gate::Send(rest)
+                }
+            }
+            None if v.awake => {
+                v.last_active = Instant::now();
+                Gate::Send(text)
+            }
+            None => Gate::Drop,
+        }
+    }
+
+    /// `/talk wake <word>`: keep what was heard; after the last take, use
+    /// and save the word. `None` when no word is being learnt.
+    fn learn_wake_word(&mut self, text: &str) -> Option<Vec<Effect>> {
+        let v = self.voice.as_mut()?;
+        let learning = v.learning.as_mut()?;
+        learning.heard.push(text.to_string());
+        let n = learning.heard.len();
+        if n < WAKE_TAKES {
+            self.push_notice(format!("🎙 heard “{text}” ({n}/{WAKE_TAKES})"));
+            return Some(vec![]);
+        }
+        let Learning { word, heard } = v.learning.take()?;
+        let aliases = wake::learn(&word, &heard);
+        v.wake = WakeWord::new(&word, &aliases);
+        v.awake = false;
+        let heard_as = std::iter::once(wake::normalize(&word))
+            .chain(aliases.iter().cloned())
+            .map(|a| format!("“{a}”"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.push_notice(format!(
+            "🎙 heard “{text}” ({n}/{WAKE_TAKES}). The wake word is now “{word}”, recognized as \
+             {heard_as} — saved to your config. Say “{word}” to start."
+        ));
+        Some(vec![Effect::Talk(TalkCmd::SaveWake { word, aliases })])
+    }
+
+    /// The wake word, heard while a reply is read aloud, stops the reply
+    /// (and a running turn, as Esc does) and opens the conversation.
+    fn interrupt_on_wake_word(&mut self, text: &str) -> Vec<Effect> {
+        let Some(v) = &mut self.voice else {
+            return vec![];
+        };
+        let heard = v.speaking
+            && v.wake
+                .as_ref()
+                .is_some_and(|w| w.find_anywhere(text).is_some());
+        if !heard {
+            return vec![];
+        }
+        v.speaking = false;
+        v.awake = true;
+        v.last_active = Instant::now();
+        self.dirty = true;
+        let mut effects = vec![Effect::Talk(TalkCmd::Hush)];
+        if self.running {
+            self.cells
+                .push(Cell::Notice("🎙 interrupted — cancelling turn".into()));
+            effects.push(Effect::CancelTurn);
+        } else {
+            self.cells.push(Cell::Notice("🎙 interrupted".into()));
+        }
+        effects.push(Effect::Talk(TalkCmd::Chime));
+        effects
+    }
+
     /// Send a transcript as the user's message, marked as spoken.
     fn send_spoken(&mut self, text: String) -> Vec<Effect> {
         if self.history.last() != Some(&text) {
@@ -1099,7 +1495,71 @@ impl App {
         self.live_text = false;
         self.cells.push(Cell::User(format!("🎙 {text}")));
         self.dirty = true;
+        self.spoken_turn = Some(SpokenTurn::new());
         vec![Effect::Submit(text)]
+    }
+
+    /// "Are you done?" during a turn: answer now (aloud when replies are),
+    /// and keep working; nothing is queued.
+    fn answer_status(&mut self, asked: &str) -> Vec<Effect> {
+        let line = if self.running {
+            match &self.activity {
+                Some(doing) => {
+                    format!("Please give me a moment, I'm still on it. I'm {doing} right now.")
+                }
+                None => "Please give me a moment, I'm still on it.".to_string(),
+            }
+        } else {
+            "I'm waiting for you to answer the question on screen.".to_string()
+        };
+        let aloud = self.voice.as_ref().is_some_and(|v| v.aloud);
+        self.push_notice(format!("🎙 {asked} — 🔊 {line}"));
+        if let Some(t) = &mut self.spoken_turn {
+            t.quiet_since = Instant::now();
+        }
+        if aloud {
+            vec![Effect::Talk(TalkCmd::Say(line))]
+        } else {
+            vec![]
+        }
+    }
+
+    /// A spoken message that has been quiet a while gets a short line
+    /// ("let me think about that"); a long, quiet turn one more ("still
+    /// working on it"). Never over a reply being read out.
+    fn thinking_line(&mut self) -> Option<Vec<Effect>> {
+        let t = self.spoken_turn.as_mut()?;
+        let ended = (t.started && !self.running)
+            || (!t.started && t.sent_at.elapsed() > Duration::from_secs(20));
+        if ended {
+            self.spoken_turn = None;
+            return None;
+        }
+        let v = self.voice.as_ref()?;
+        if !v.aloud || !v.fillers {
+            return None;
+        }
+        if v.speaking {
+            t.quiet_since = Instant::now();
+            return None;
+        }
+        let quiet = t.quiet_since.elapsed();
+        let line = if !t.replied && !t.hinted && quiet >= HINT_AFTER {
+            t.hinted = true;
+            if self.activity.is_some() {
+                any_line(LOOKING_LINES)
+            } else {
+                any_line(THINKING_LINES)
+            }
+        } else if !t.stilled && quiet >= STILL_AFTER {
+            t.stilled = true;
+            any_line(STILL_LINES)
+        } else {
+            return None;
+        };
+        t.quiet_since = Instant::now();
+        self.push_notice(format!("🔊 {line}"));
+        Some(vec![Effect::Talk(TalkCmd::Say(line))])
     }
 
     fn on_agent(&mut self, event: AgentEvent) {
@@ -1119,12 +1579,22 @@ impl App {
             }
             AgentEvent::TurnStarted { .. } => {
                 self.running = true;
+                self.activity = None;
+                if let Some(t) = &mut self.spoken_turn {
+                    t.started = true;
+                }
                 self.reviewing = false;
                 self.waiting_slot = false;
                 self.active_agents.clear();
                 self.running_agents.clear();
             }
             AgentEvent::AssistantText { delta } => {
+                if let Some(t) = &mut self.spoken_turn
+                    && !delta.trim().is_empty()
+                {
+                    t.replied = true;
+                    t.quiet_since = Instant::now();
+                }
                 // Thinking is transient: once the answer starts, drop it;
                 // a reviewed answer replaces its drafts.
                 self.waiting_slot = false;
@@ -1233,6 +1703,7 @@ impl App {
                 name,
                 summary,
             } => {
+                self.activity = Some(activity(&name, &summary));
                 self.live_text = false;
                 self.waiting_slot = false;
                 // Thinking that led up to this tool call has served its purpose.
@@ -1276,6 +1747,7 @@ impl App {
                 // A finishing task instance stops counting as running (it
                 // stays in active_agents as "ran this turn").
                 self.running_agents.remove(&call_id);
+                self.activity = None;
                 let first = output_preview
                     .lines()
                     .next()
@@ -2599,6 +3071,32 @@ pub fn transcript_lines(cells: &[Cell], width: usize) -> Vec<Line<'static>> {
 /// Whether a line typed after "where are your models?" is a folder rather
 /// than a slash command: anything not starting with `/`, or a `/` path with
 /// more than one component (`/home/me/models`), or an existing folder.
+/// What becomes of words heard under a wake word.
+enum Gate {
+    Send(String),
+    /// Just the wake word: the conversation opened, nothing to send.
+    Woke,
+    /// No wake word, and no conversation open.
+    Drop,
+}
+
+/// A word `/talk wake` can learn: one to three words of letters.
+fn wake_word_ok(word: &str) -> Result<(), String> {
+    let ok = word.chars().count() <= 30
+        && word.split_whitespace().count() <= 3
+        && word.chars().any(char::is_alphabetic)
+        && word
+            .chars()
+            .all(|c| c.is_alphabetic() || c == ' ' || c == '-' || c == '\'');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "/talk wake {word}: a wake word is one to three words of letters, e.g. /talk wake Jarvis"
+        ))
+    }
+}
+
 /// The name in `/talk <name>`: who Rocinante is talking to.
 fn talk_name(raw: &str) -> Result<String, String> {
     let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -4520,9 +5018,354 @@ mod tests {
             VoiceMsg::Ready {
                 mic: "Test Mic".into(),
                 speakers: Some("Test Speakers".into()),
+                wake: None,
+                awake_secs: 30,
+                fillers: true,
             },
         );
         a
+    }
+
+    /// `/talk` with the wake word "Roci", ready and asleep.
+    fn talking_with_wake() -> App {
+        let mut a = app();
+        talk(&mut a, "/talk");
+        voice(
+            &mut a,
+            VoiceMsg::Ready {
+                mic: "Test Mic".into(),
+                speakers: Some("Test Speakers".into()),
+                wake: WakeWord::new("Roci", &[]),
+                awake_secs: 30,
+                fillers: true,
+            },
+        );
+        a
+    }
+
+    fn submitted(effects: &[Effect]) -> Option<&str> {
+        effects.iter().find_map(|e| match e {
+            Effect::Submit(text) => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn nothing_is_sent_until_the_wake_word() {
+        let mut a = talking_with_wake();
+        assert!(a.voice.as_ref().unwrap().asleep());
+        assert!(voice(&mut a, VoiceMsg::Heard("run the tests".into())).is_empty());
+        assert!(a.voice.as_ref().unwrap().asleep(), "still waiting for Roci");
+        // The wake word with a request: the request goes out, without it.
+        let effects = voice(&mut a, VoiceMsg::Heard("Hey Roci, run the tests.".into()));
+        assert_eq!(submitted(&effects), Some("Run the tests."));
+        // The conversation is open: no wake word needed now.
+        let effects = voice(&mut a, VoiceMsg::Heard("and lint too".into()));
+        assert_eq!(submitted(&effects), Some("and lint too"));
+    }
+
+    #[test]
+    fn the_wake_word_alone_chimes_and_listens() {
+        let mut a = talking_with_wake();
+        assert_eq!(
+            voice(&mut a, VoiceMsg::Heard("Roci.".into())),
+            vec![Effect::Talk(TalkCmd::Chime)]
+        );
+        assert!(!a.voice.as_ref().unwrap().asleep());
+        let effects = voice(&mut a, VoiceMsg::Heard("what time is it".into()));
+        assert_eq!(submitted(&effects), Some("what time is it"));
+    }
+
+    #[test]
+    fn quiet_closes_the_conversation() {
+        let mut a = talking_with_wake();
+        voice(&mut a, VoiceMsg::Heard("Roci".into()));
+        let v = a.voice.as_mut().unwrap();
+        v.awake_for = Duration::from_millis(0);
+        v.last_active = Instant::now() - Duration::from_secs(1);
+        a.update(Msg::Tick);
+        assert!(a.voice.as_ref().unwrap().asleep());
+        assert!(voice(&mut a, VoiceMsg::Heard("hello?".into())).is_empty());
+    }
+
+    #[test]
+    fn a_running_turn_keeps_the_conversation_open() {
+        let mut a = talking_with_wake();
+        voice(&mut a, VoiceMsg::Heard("Roci".into()));
+        a.running = true;
+        let v = a.voice.as_mut().unwrap();
+        v.awake_for = Duration::from_millis(0);
+        v.last_active = Instant::now() - Duration::from_secs(1);
+        a.update(Msg::Tick);
+        assert!(!a.voice.as_ref().unwrap().asleep());
+    }
+
+    #[test]
+    fn the_wake_word_interrupts_a_reply() {
+        let mut a = talking_with_wake();
+        voice(&mut a, VoiceMsg::Speaking);
+        // The reply's own echo does nothing.
+        assert!(
+            voice(
+                &mut a,
+                VoiceMsg::HeardOverReply("the build is green and".into())
+            )
+            .is_empty()
+        );
+        a.running = true;
+        let effects = voice(
+            &mut a,
+            VoiceMsg::HeardOverReply("green and Roci stop".into()),
+        );
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Talk(TalkCmd::Hush),
+                Effect::CancelTurn,
+                Effect::Talk(TalkCmd::Chime)
+            ]
+        );
+        let v = a.voice.as_ref().unwrap();
+        assert!(!v.speaking && !v.asleep());
+        // A late clip after the reply stopped is ignored.
+        assert!(voice(&mut a, VoiceMsg::HeardOverReply("Roci".into())).is_empty());
+    }
+
+    #[test]
+    fn talk_wake_learns_a_new_word() {
+        let mut a = talking_with_wake();
+        assert_eq!(
+            talk(&mut a, "/talk wake Jarvis"),
+            vec![Effect::Talk(TalkCmd::Learning("Jarvis".into()))]
+        );
+        // The takes are kept, not sent.
+        assert!(voice(&mut a, VoiceMsg::Heard("Jarvis.".into())).is_empty());
+        assert!(voice(&mut a, VoiceMsg::Heard("Travis".into())).is_empty());
+        let effects = voice(&mut a, VoiceMsg::Heard("Jarvis".into()));
+        assert_eq!(
+            effects,
+            vec![Effect::Talk(TalkCmd::SaveWake {
+                word: "Jarvis".into(),
+                aliases: vec!["travis".into()],
+            })]
+        );
+        let v = a.voice.as_ref().unwrap();
+        assert!(v.asleep(), "waits for the new word");
+        // Roci no longer wakes it; Travis (as whisper heard it) does.
+        assert!(voice(&mut a, VoiceMsg::Heard("Roci, hello".into())).is_empty());
+        let effects = voice(&mut a, VoiceMsg::Heard("Travis, hello".into()));
+        assert_eq!(submitted(&effects), Some("Hello"));
+    }
+
+    #[test]
+    fn talk_wake_off_and_checks() {
+        let mut a = app();
+        // Learning needs the microphone.
+        assert!(talk(&mut a, "/talk wake Jarvis").is_empty());
+        assert_eq!(talk(&mut a, "/talk wake <x>"), vec![]);
+        assert!(matches!(last_cell(&a), Cell::Error(_)));
+        let mut a = talking_with_wake();
+        assert_eq!(
+            talk(&mut a, "/talk wake off"),
+            vec![Effect::Talk(TalkCmd::SaveWake {
+                word: String::new(),
+                aliases: vec![]
+            })]
+        );
+        let effects = voice(&mut a, VoiceMsg::Heard("anything at all".into()));
+        assert_eq!(submitted(&effects), Some("anything at all"));
+    }
+
+    /// Back-date the spoken turn's quiet, as if `by` had passed.
+    fn quiet_for(a: &mut App, by: Duration) {
+        let t = a.spoken_turn.as_mut().expect("a spoken turn");
+        t.quiet_since = Instant::now().checked_sub(by).unwrap();
+    }
+
+    fn said(effects: &[Effect]) -> Option<&str> {
+        effects.iter().find_map(|e| match e {
+            Effect::Talk(TalkCmd::Say(line)) => Some(line.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Talking, a spoken message sent and its turn running.
+    fn spoken_turn_running() -> App {
+        let mut a = talking(None);
+        let effects = voice(&mut a, VoiceMsg::Heard("why is the build slow".into()));
+        assert!(matches!(effects.as_slice(), [Effect::Submit(_)]));
+        started(&mut a);
+        a
+    }
+
+    #[test]
+    fn a_quiet_spoken_turn_gets_a_thinking_line_once() {
+        let mut a = spoken_turn_running();
+        assert!(said(&a.update(Msg::Tick)).is_none(), "not straight away");
+        quiet_for(&mut a, HINT_AFTER);
+        let effects = a.update(Msg::Tick);
+        let line = said(&effects).expect("a thinking line").to_string();
+        assert!(THINKING_LINES.contains(&line.as_str()), "{line}");
+        assert!(matches!(last_cell(&a), Cell::Notice(n) if n.contains(&line)));
+        quiet_for(&mut a, HINT_AFTER);
+        assert!(said(&a.update(Msg::Tick)).is_none(), "once per turn");
+    }
+
+    #[test]
+    fn a_tool_call_makes_it_a_looking_line() {
+        let mut a = spoken_turn_running();
+        a.update(agent(AgentEvent::ToolCallStarted {
+            call_id: "c1".into(),
+            name: "grep".into(),
+            summary: "grep: build".into(),
+        }));
+        quiet_for(&mut a, HINT_AFTER);
+        let line = said(&a.update(Msg::Tick)).unwrap().to_string();
+        assert!(LOOKING_LINES.contains(&line.as_str()), "{line}");
+    }
+
+    #[test]
+    fn a_reply_that_starts_first_cancels_the_line() {
+        let mut a = spoken_turn_running();
+        a.update(agent(AgentEvent::AssistantText {
+            delta: "It's the linker.".into(),
+        }));
+        quiet_for(&mut a, HINT_AFTER);
+        assert!(said(&a.update(Msg::Tick)).is_none());
+    }
+
+    #[test]
+    fn never_over_a_reply_being_read() {
+        let mut a = spoken_turn_running();
+        voice(&mut a, VoiceMsg::Speaking);
+        quiet_for(&mut a, STILL_AFTER);
+        assert!(said(&a.update(Msg::Tick)).is_none());
+    }
+
+    #[test]
+    fn a_long_quiet_turn_says_still_working_once() {
+        let mut a = spoken_turn_running();
+        a.update(agent(AgentEvent::AssistantText {
+            delta: "Let me check.".into(),
+        }));
+        quiet_for(&mut a, HINT_AFTER);
+        assert!(said(&a.update(Msg::Tick)).is_none(), "it already spoke");
+        quiet_for(&mut a, STILL_AFTER);
+        let line = said(&a.update(Msg::Tick)).unwrap().to_string();
+        assert!(STILL_LINES.contains(&line.as_str()), "{line}");
+        quiet_for(&mut a, STILL_AFTER);
+        assert!(said(&a.update(Msg::Tick)).is_none(), "once per turn");
+    }
+
+    #[test]
+    fn no_lines_when_off_quiet_or_typed() {
+        // `[voice] fillers = false`.
+        let mut a = app();
+        talk(&mut a, "/talk");
+        voice(
+            &mut a,
+            VoiceMsg::Ready {
+                mic: "Test Mic".into(),
+                speakers: Some("Test Speakers".into()),
+                wake: None,
+                awake_secs: 30,
+                fillers: false,
+            },
+        );
+        voice(&mut a, VoiceMsg::Heard("hello".into()));
+        started(&mut a);
+        quiet_for(&mut a, STILL_AFTER);
+        assert!(said(&a.update(Msg::Tick)).is_none());
+        // A typed message: no spoken turn at all.
+        let mut b = talking(None);
+        type_str(&mut b, "hello");
+        b.update(key(KeyCode::Enter));
+        started(&mut b);
+        assert!(b.spoken_turn.is_none());
+    }
+
+    #[test]
+    fn the_line_ends_with_the_turn() {
+        let mut a = spoken_turn_running();
+        a.update(agent(AgentEvent::TurnFinished {
+            turn_id: Uuid::new_v4(),
+        }));
+        a.update(Msg::Tick);
+        assert!(a.spoken_turn.is_none());
+    }
+
+    #[test]
+    fn are_you_done_is_answered_not_queued() {
+        let mut a = spoken_turn_running();
+        a.update(agent(AgentEvent::ToolCallStarted {
+            call_id: "c1".into(),
+            name: "read".into(),
+            summary: "read: crates/rocinante-tui/src/app.rs".into(),
+        }));
+        let effects = voice(&mut a, VoiceMsg::Heard("Are you done yet?".into()));
+        assert_eq!(
+            said(&effects),
+            Some("Please give me a moment, I'm still on it. I'm reading app.rs right now.")
+        );
+        assert!(a.voice_queue.is_empty(), "not queued");
+        assert!(a.running, "the turn keeps going");
+        // Anything else still waits for the turn.
+        assert!(voice(&mut a, VoiceMsg::Heard("then commit it".into())).is_empty());
+        assert_eq!(a.voice_queue, ["then commit it"]);
+    }
+
+    #[test]
+    fn are_you_done_through_the_wake_word() {
+        let mut a = talking_with_wake();
+        voice(&mut a, VoiceMsg::Heard("Roci, run the tests".into()));
+        started(&mut a);
+        // Asleep again: only the wake word gets through.
+        a.voice.as_mut().unwrap().awake = false;
+        assert!(voice(&mut a, VoiceMsg::Heard("are you done".into())).is_empty());
+        let effects = voice(&mut a, VoiceMsg::Heard("Roci, are you done?".into()));
+        assert_eq!(
+            said(&effects),
+            Some("Please give me a moment, I'm still on it.")
+        );
+        assert!(a.voice_queue.is_empty());
+    }
+
+    #[test]
+    fn are_you_done_when_quiet_is_answered_on_screen() {
+        let mut a = spoken_turn_running();
+        talk(&mut a, "/talk quiet");
+        let effects = voice(&mut a, VoiceMsg::Heard("still working?".into()));
+        assert!(said(&effects).is_none());
+        assert!(matches!(last_cell(&a), Cell::Notice(n) if n.contains("still on it")));
+        assert!(a.voice_queue.is_empty());
+    }
+
+    #[test]
+    fn tool_activity_in_words() {
+        assert_eq!(activity("read", "read: src/lib.rs"), "reading lib.rs");
+        assert_eq!(
+            activity("edit", "edit: /a/b/Cargo.toml"),
+            "editing Cargo.toml"
+        );
+        assert_eq!(activity("bash", "bash: cargo test"), "running a command");
+        assert_eq!(activity("grep", "grep: foo"), "searching the code");
+        assert_eq!(activity("read", "read: ?"), "reading a file");
+        assert_eq!(activity("mcp_thing", "x"), "using the mcp thing tool");
+    }
+
+    #[test]
+    fn talk_voices_and_voice() {
+        let mut a = app();
+        assert_eq!(
+            talk(&mut a, "/talk voices"),
+            vec![Effect::Talk(TalkCmd::ListVoices)]
+        );
+        assert_eq!(
+            talk(&mut a, "/talk voice Maeve"),
+            vec![Effect::Talk(TalkCmd::Voice("Maeve".into()))]
+        );
+        assert!(talk(&mut a, "/talk voice").is_empty());
+        assert!(a.voice.is_none(), "neither starts listening");
     }
 
     #[test]
@@ -4725,6 +5568,9 @@ mod tests {
             VoiceMsg::Ready {
                 mic: "Test Mic".into(),
                 speakers: None,
+                wake: None,
+                awake_secs: 30,
+                fillers: true,
             },
         );
         assert!(!b.voice.as_ref().unwrap().aloud);

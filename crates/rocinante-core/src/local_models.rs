@@ -318,6 +318,38 @@ pub fn save_alias(alias: &str, file: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Set `[voice] <key>` (`voice`, or `elevenlabs_voice`) in the user
+/// config; `None` removes it (the default voice).
+pub fn save_voice(key: &str, voice: Option<&str>) -> Result<PathBuf, String> {
+    let path = user_config_path().ok_or("no home directory")?;
+    edit_config(&path, |doc| {
+        let section = table(doc, "voice");
+        match voice {
+            Some(name) => section[key] = toml_edit::value(name),
+            None => {
+                section.remove(key);
+            }
+        }
+    })?;
+    Ok(path)
+}
+
+/// Set `[voice] wake_word` and `wake_aliases` in the user config.
+pub fn save_wake_word(word: &str, aliases: &[String]) -> Result<PathBuf, String> {
+    let path = user_config_path().ok_or("no home directory")?;
+    edit_config(&path, |doc| {
+        let section = table(doc, "voice");
+        section["wake_word"] = toml_edit::value(word);
+        if aliases.is_empty() {
+            section.remove("wake_aliases");
+        } else {
+            let list: toml_edit::Array = aliases.iter().map(String::as_str).collect();
+            section["wake_aliases"] = toml_edit::value(list);
+        }
+    })?;
+    Ok(path)
+}
+
 fn table<'a>(doc: &'a mut toml_edit::DocumentMut, key: &str) -> &'a mut toml_edit::Table {
     if !doc.contains_table(key) {
         doc.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));

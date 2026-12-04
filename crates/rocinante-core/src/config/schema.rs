@@ -676,9 +676,77 @@ pub struct VoiceConfig {
     /// sends your sentence while you are still thinking.
     #[serde(default = "default_pause_ms")]
     pub pause_ms: u32,
-    /// Read replies aloud (Phonon) when the machine has speakers.
+    /// Read replies aloud when the machine has speakers.
     #[serde(default = "default_speak")]
     pub speak: bool,
+    /// What reads replies aloud: `phonon` (on this machine, the default) or
+    /// `elevenlabs` (ElevenLabs, with `ELEVENLABS_API_KEY`; the reply text
+    /// is sent to them and uses your credits).
+    #[serde(default = "default_tts")]
+    pub tts: String,
+    /// With `tts = "elevenlabs"`: the voice, a name (or voice ID) from your
+    /// ElevenLabs library (`/talk voices` lists it). Unset: the first of
+    /// ElevenLabs' own voices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevenlabs_voice: Option<String>,
+    /// With `tts = "elevenlabs"`: the model (`eleven_flash_v2_5`, the
+    /// fastest and cheapest, by default).
+    #[serde(default = "default_elevenlabs_model")]
+    pub elevenlabs_model: String,
+    /// The voice replies are read in: a name from `/talk voices` (Zoey,
+    /// Easton, Maeve or Alfie). Unset: Phonon's own voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// Nothing is sent until this word is heard ("Roci, run the tests"); it
+    /// also interrupts a reply being read aloud. "" turns it off: everything
+    /// heard is sent, as before.
+    #[serde(default = "default_wake_word")]
+    pub wake_word: String,
+    /// Other ways whisper writes the wake word, learnt by `/talk wake`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_aliases: Vec<String>,
+    /// Seconds of quiet after which the wake word is needed again.
+    #[serde(default = "default_awake_secs")]
+    pub awake_secs: u32,
+    /// Saying the wake word while a reply is read aloud stops it.
+    #[serde(default = "default_interrupt")]
+    pub interrupt: bool,
+    /// Short spoken lines while a spoken message's turn is quiet ("Hmm,
+    /// let me think about that"), and one in a long turn ("Still working
+    /// on it"). "Are you done?" is answered either way.
+    #[serde(default = "default_fillers")]
+    pub fillers: bool,
+}
+
+fn default_fillers() -> bool {
+    true
+}
+
+fn default_tts() -> String {
+    "phonon".into()
+}
+
+fn default_elevenlabs_model() -> String {
+    "eleven_flash_v2_5".into()
+}
+
+impl VoiceConfig {
+    /// `tts = "elevenlabs"` (any case).
+    pub fn wants_elevenlabs(&self) -> bool {
+        self.tts.trim().eq_ignore_ascii_case("elevenlabs")
+    }
+}
+
+fn default_wake_word() -> String {
+    "Roci".into()
+}
+
+fn default_awake_secs() -> u32 {
+    30
+}
+
+fn default_interrupt() -> bool {
+    true
 }
 
 fn default_speak() -> bool {
@@ -699,6 +767,15 @@ impl Default for VoiceConfig {
             stt_model: default_stt_model(),
             pause_ms: default_pause_ms(),
             speak: default_speak(),
+            tts: default_tts(),
+            elevenlabs_voice: None,
+            elevenlabs_model: default_elevenlabs_model(),
+            voice: None,
+            wake_word: default_wake_word(),
+            wake_aliases: Vec::new(),
+            awake_secs: default_awake_secs(),
+            interrupt: default_interrupt(),
+            fillers: default_fillers(),
         }
     }
 }

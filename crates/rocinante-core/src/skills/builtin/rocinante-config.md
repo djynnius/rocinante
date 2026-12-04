@@ -1,6 +1,6 @@
 ---
 name: rocinante-config
-description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini, bedrock, xai/Grok), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
+description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini, bedrock, xai/Grok), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud, reply voice, ElevenLabs voices, wake word). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
 ---
 
 # Rocinante configuration
@@ -221,7 +221,17 @@ mcp = true                   # also register pixelox's MCP server once installed
 stt_model = "base.en"        # tiny.en (fastest, older machines) | base.en | small.en (most accurate)
 pause_ms = 800               # quiet (ms) that ends what the user said; 1200 if /talk cuts them off
 speak = true                 # false = never read replies aloud
+# voice = "FILL_IN_VOICE_NAME"   # reply voice: "Zoey", "Easton", "Maeve" or "Alfie"; unset = default
+tts = "phonon"               # phonon (default, on this machine) | elevenlabs (sends reply text to ElevenLabs)
+# elevenlabs_voice = "FILL_IN_NAME_OR_VOICE_ID"   # only with tts = "elevenlabs"
+# elevenlabs_model = "eleven_flash_v2_5"
+wake_word = "Roci"           # "" = no wake word (everything heard is sent)
+awake_secs = 30              # quiet (s) before the wake word is needed again
+interrupt = true             # saying the wake word stops a reply being read aloud
+fillers = true               # false = no "let me think about that" lines while a spoken turn is quiet
 ```
+
+To change the voice or teach a wake word, tell the user to type `/talk voice <name>` or `/talk wake <word>`: those commands download the voice or record the word and write `[voice]` themselves. NEVER write `wake_aliases` by hand. For `tts = "elevenlabs"`, the key goes in the `ELEVENLABS_API_KEY` environment variable — NEVER in this file; check it with the `bash` tool (`echo ${ELEVENLABS_API_KEY:+set}`) and tell the user if it is missing.
 
 **Browser** (the `browser` tool; applies to the next session):
 

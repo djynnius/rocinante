@@ -38,7 +38,7 @@ async fn main() {
     let opts = ListenerOptions {
         vad: paths[0].clone(),
         model: paths[1].clone(),
-        prompt: prompt_for(Some("Donald")),
+        prompt: prompt_for(Some("Donald"), Some("Roci")),
         pause_ms: rocinante_voice::DEFAULT_PAUSE_MS,
     };
     let t0 = Instant::now();

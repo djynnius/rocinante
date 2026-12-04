@@ -266,9 +266,34 @@ fn voice_span(voice: &VoiceView) -> Span<'static> {
         .map(|n| format!(" {n}"))
         .unwrap_or_default();
     if voice.speaking {
+        let how = match &voice.wake {
+            Some(w) => format!("say “{}” or Esc stops", w.word()),
+            None => "Esc stops".into(),
+        };
         return Span::styled(
-            "  🔊 replying aloud · Esc stops".to_string(),
+            format!("  🔊 replying aloud · {how}"),
             Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+        );
+    }
+    if let Some(learning) = &voice.learning
+        && matches!(voice.state, VoiceState::Listening)
+    {
+        return Span::styled(
+            format!(
+                "  🎙 say “{}” ({}/{})",
+                learning.word,
+                learning.heard.len() + 1,
+                crate::app::WAKE_TAKES
+            ),
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        );
+    }
+    if let Some(w) = voice.wake.as_ref().filter(|_| voice.asleep())
+        && matches!(voice.state, VoiceState::Listening)
+    {
+        return Span::styled(
+            format!("  🎙{who} say “{}”", w.word()),
+            Style::new().fg(Color::DarkGray),
         );
     }
     match &voice.state {
@@ -1685,14 +1710,9 @@ mod tests {
     #[test]
     fn voice_status_names_the_speaker_and_state() {
         let view = |name: Option<&str>, state| {
-            voice_span(&VoiceView {
-                name: name.map(String::from),
-                state,
-                aloud: true,
-                speaking: false,
-            })
-            .content
-            .into_owned()
+            voice_span(&VoiceView::new(name.map(String::from), state))
+                .content
+                .into_owned()
         };
         assert_eq!(
             view(Some("Donald"), VoiceState::Listening),
@@ -1711,12 +1731,26 @@ mod tests {
             ),
             "  🎙 loading the speech model…"
         );
-        let replying = voice_span(&VoiceView {
-            name: None,
-            state: VoiceState::Listening,
-            aloud: true,
-            speaking: true,
+        let mut replying = VoiceView::new(None, VoiceState::Listening);
+        replying.speaking = true;
+        assert_eq!(
+            voice_span(&replying).content,
+            "  🔊 replying aloud · Esc stops"
+        );
+        replying.wake = rocinante_core::wake::WakeWord::new("Roci", &[]);
+        assert_eq!(
+            voice_span(&replying).content,
+            "  🔊 replying aloud · say “Roci” or Esc stops"
+        );
+        // Waiting for the wake word, and learning a new one.
+        let mut asleep = VoiceView::new(Some("Donald".into()), VoiceState::Listening);
+        asleep.wake = rocinante_core::wake::WakeWord::new("Roci", &[]);
+        asleep.awake = false;
+        assert_eq!(voice_span(&asleep).content, "  🎙 Donald say “Roci”");
+        asleep.learning = Some(crate::app::Learning {
+            word: "Jarvis".into(),
+            heard: vec!["jarvis".into()],
         });
-        assert_eq!(replying.content, "  🔊 replying aloud · Esc stops");
+        assert_eq!(voice_span(&asleep).content, "  🎙 say “Jarvis” (2/3)");
     }
 }

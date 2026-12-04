@@ -53,6 +53,18 @@ enum VoiceIn {
         /// Boxed: the listener and speaker are large next to `Ui`.
         voice: Box<StartedVoice>,
     },
+    /// A line for the transcript from a task that outlives `/talk`
+    /// (choosing a voice).
+    #[cfg(feature = "voice")]
+    Notice(String),
+    /// `/talk voice <name>`: the voice is ready; `line` is said in it.
+    /// `cloud` is the ElevenLabs connection for an ElevenLabs voice.
+    #[cfg(feature = "voice")]
+    VoiceChosen {
+        choice: rocinante_voice::VoiceChoice,
+        line: String,
+        cloud: Option<rocinante_voice::elevenlabs::ElevenLabs>,
+    },
 }
 
 /// A `/talk` that finished starting.
@@ -60,8 +72,15 @@ enum VoiceIn {
 struct StartedVoice {
     listener: rocinante_voice::Listener,
     mic: String,
-    /// Phonon and the speakers, when replies can be read aloud.
+    /// Phonon (or ElevenLabs) and the speakers, when replies can be read
+    /// aloud, with a name for them.
     speaker: Option<(rocinante_voice::Speaker, String)>,
+    wake: Option<rocinante_core::wake::WakeWord>,
+    awake_secs: u32,
+    /// `[voice] fillers`.
+    fillers: bool,
+    /// `[voice] interrupt`: watch for the wake word over replies.
+    interrupt: bool,
 }
 
 /// The event loop's side of `/talk`.
@@ -81,6 +100,13 @@ struct Voice {
     /// Read replies aloud (`/talk quiet` turns it off).
     #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     aloud: bool,
+    /// The wake word whisper is told to expect.
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    wake_word: Option<String>,
+    /// While a reply plays, listen for the wake word (instead of pausing
+    /// the microphone).
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    interrupt: bool,
 }
 
 impl Voice {
@@ -107,16 +133,27 @@ impl Voice {
     #[cfg(not(feature = "voice"))]
     fn on_agent_event(&mut self, _event: &AgentEvent) {}
 
-    /// The microphone hears the speakers: pause it while a reply plays.
+    /// The microphone hears the speakers: while a reply plays, it only
+    /// listens for the wake word (or, without one, pauses).
     #[cfg(feature = "voice")]
     fn on_voice_msg(&self, msg: &VoiceMsg) {
         if let Some(listener) = &self.listener {
             match msg {
+                VoiceMsg::Speaking if self.interrupt => listener.set_interrupting(true),
                 VoiceMsg::Speaking => listener.set_paused(true),
-                VoiceMsg::SpeechDone => listener.set_paused(false),
+                VoiceMsg::SpeechDone => {
+                    listener.set_interrupting(false);
+                    listener.set_paused(false);
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Whisper's spelling hints for the current speaker and wake word.
+    #[cfg(feature = "voice")]
+    fn prompt(&self, name: Option<&str>) -> String {
+        rocinante_voice::prompt_for(name, self.wake_word.as_deref())
     }
 
     #[cfg(not(feature = "voice"))]
@@ -270,13 +307,39 @@ async fn event_loop(
                 }
                 VoiceIn::Ui { .. } => {}
                 #[cfg(feature = "voice")]
+                VoiceIn::Notice(text) => app.push_notice(text),
+                #[cfg(feature = "voice")]
+                VoiceIn::VoiceChosen { choice, line, cloud } => {
+                    match &voice.speaker {
+                        // Talking: the reply voice changes now.
+                        Some(speaker) if speaker.takes(&choice) => {
+                            speaker.set_voice(choice);
+                            speaker.stop();
+                            speaker.say(line);
+                        }
+                        _ => {
+                            tokio::spawn(preview_voice(choice, cloud, line, voice_tx.clone()));
+                        }
+                    }
+                }
+                #[cfg(feature = "voice")]
                 VoiceIn::Started { generation, voice: started } => {
-                    let StartedVoice { listener, mic, speaker } = *started;
+                    let StartedVoice {
+                        listener,
+                        mic,
+                        speaker,
+                        wake,
+                        awake_secs,
+                        fillers,
+                        interrupt,
+                    } = *started;
                     if generation == voice.generation && app.voice.is_some() {
                         voice.starting = false;
+                        voice.wake_word = wake.as_ref().map(|w| w.word().to_string());
+                        voice.interrupt = interrupt && wake.is_some();
                         // The name may have changed while the models loaded.
                         let name = app.voice.as_ref().and_then(|v| v.name.clone());
-                        listener.set_prompt(rocinante_voice::prompt_for(name.as_deref()));
+                        listener.set_prompt(voice.prompt(name.as_deref()));
                         voice.listener = Some(listener);
                         let (speaker, speakers) = match speaker {
                             Some((speaker, out)) => (Some(speaker), Some(out)),
@@ -287,7 +350,13 @@ async fn event_loop(
                         voice.sentences = Default::default();
                         let chat = rocinante_core::prompt::VoiceChat { name, aloud: voice.aloud };
                         let _ = cmd_tx.send(DriverCmd::SetVoice(Some(chat))).await;
-                        effects = app.update(Msg::Voice(VoiceMsg::Ready { mic, speakers }));
+                        effects = app.update(Msg::Voice(VoiceMsg::Ready {
+                            mic,
+                            speakers,
+                            wake,
+                            awake_secs,
+                            fillers,
+                        }));
                     } else {
                         stop_listener(listener);
                         if let Some((speaker, _)) = speaker {
@@ -600,6 +669,12 @@ async fn talk(
             if let Some(speaker) = &voice.speaker {
                 speaker.stop();
             }
+            // The speakers fall silent at once: listen normally straight
+            // away, so words right after an interruption are not lost.
+            if let Some(listener) = &voice.listener {
+                listener.set_interrupting(false);
+                listener.set_paused(false);
+            }
         }
         TalkCmd::Aloud(on) => {
             if on && voice.speaker.is_none() {
@@ -623,9 +698,47 @@ async fn talk(
             let chat = VoiceChat { name, aloud: on };
             let _ = cmd_tx.send(DriverCmd::SetVoice(Some(chat))).await;
         }
+        TalkCmd::ListVoices if voice_cfg.wants_elevenlabs() => {
+            app.push_notice("🔊 asking ElevenLabs for your voices…".to_string());
+            tokio::spawn(list_cloud_voices(voice_cfg, tx.clone()));
+        }
+        TalkCmd::ListVoices => app.push_notice(voice_list(voice_cfg.voice.as_deref())),
+        TalkCmd::Voice(name) if voice_cfg.wants_elevenlabs() => {
+            tokio::spawn(choose_cloud_voice(name, voice_cfg, tx.clone()));
+        }
+        TalkCmd::Voice(name) => {
+            tokio::spawn(choose_voice(name, tx.clone()));
+        }
+        TalkCmd::Chime => {
+            if let Some(speaker) = voice.speaker.as_ref().filter(|_| voice.aloud) {
+                speaker.chime();
+            }
+        }
+        TalkCmd::Say(line) => {
+            if let Some(speaker) = voice.speaker.as_ref().filter(|_| voice.aloud) {
+                speaker.say(line);
+            }
+        }
+        TalkCmd::Learning(word) => {
+            if let Some(listener) = &voice.listener {
+                let name = app.voice.as_ref().and_then(|v| v.name.clone());
+                listener.set_prompt(rocinante_voice::prompt_for(name.as_deref(), Some(&word)));
+            }
+        }
+        TalkCmd::SaveWake { word, aliases } => {
+            voice.wake_word = (!word.trim().is_empty()).then(|| word.clone());
+            voice.interrupt = voice_cfg.interrupt && voice.wake_word.is_some();
+            if let Some(listener) = &voice.listener {
+                let name = app.voice.as_ref().and_then(|v| v.name.clone());
+                listener.set_prompt(voice.prompt(name.as_deref()));
+            }
+            if let Err(e) = rocinante_core::local_models::save_wake_word(&word, &aliases) {
+                app.push_notice(format!("🎙 couldn't save the wake word: {e}"));
+            }
+        }
         TalkCmd::Start(name) => {
             if let Some(listener) = &voice.listener {
-                listener.set_prompt(rocinante_voice::prompt_for(name.as_deref()));
+                listener.set_prompt(voice.prompt(name.as_deref()));
                 let chat = VoiceChat {
                     name,
                     aloud: voice.aloud,
@@ -654,7 +767,7 @@ async fn talk(
     _cmd_tx: &mpsc::Sender<DriverCmd>,
 ) {
     voice.generation += 1;
-    if let TalkCmd::Start(_) = cmd {
+    if let TalkCmd::Start(_) | TalkCmd::ListVoices | TalkCmd::Voice(_) = cmd {
         app.update(Msg::Voice(VoiceMsg::Failed(
             "/talk isn't in this build: it was built without the embedded llama.cpp, which \
              carries the speech recognition"
@@ -710,9 +823,58 @@ async fn start_voice(
     } else {
         None
     };
+    // ElevenLabs when asked for and reachable; otherwise Phonon.
+    let cloud = match &speakers {
+        Some(_) if cfg.wants_elevenlabs() => match connect_cloud(&cfg).await {
+            Ok((api, voice, note)) => {
+                if let Some(note) = note {
+                    ui(VoiceMsg::Notice(format!("🔊 ElevenLabs: {note}")));
+                }
+                Some((api, voice))
+            }
+            Err(why) => {
+                ui(VoiceMsg::Notice(format!(
+                    "🔊 {why} — reading replies with Phonon instead"
+                )));
+                None
+            }
+        },
+        Some(_) => {
+            let tts = cfg.tts.trim();
+            if !tts.is_empty() && !tts.eq_ignore_ascii_case("phonon") {
+                ui(VoiceMsg::Notice(format!(
+                    "🔊 [voice] tts = \"{tts}\" isn't phonon or elevenlabs — using phonon"
+                )));
+            }
+            None
+        }
+        None => None,
+    };
+    // The Phonon voice replies are read in, from `/talk voices`.
+    let chosen = match cfg
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        None => None,
+        Some(name) if name.eq_ignore_ascii_case(rocinante_voice::voices::DEFAULT) => None,
+        Some(name) => match rocinante_voice::voices::find(name) {
+            Some(v) => Some(v),
+            None => {
+                ui(VoiceMsg::Notice(format!(
+                    "🔊 [voice] voice = \"{name}\" isn't one of the voices (`/talk voices` lists \
+                     them) — using the default"
+                )));
+                None
+            }
+        },
+    };
+    let chosen = chosen.filter(|_| cloud.is_none());
     let mut files = vec![models::VAD, model.file()];
-    if speakers.is_some() {
+    if speakers.is_some() && cloud.is_none() {
         files.extend(models::PHONON);
+        files.extend(chosen.map(|v| v.file));
     }
     let missing = models::missing_bytes(&dir, &files);
     if missing > 0 {
@@ -746,12 +908,19 @@ async fn start_voice(
         }
     }
     ui(VoiceMsg::Progress("loading the speech models".into()));
+    let wake = rocinante_core::wake::WakeWord::new(&cfg.wake_word, &cfg.wake_aliases);
     let opts = ListenerOptions {
         vad: paths[0].clone(),
         model: paths[1].clone(),
-        prompt: rocinante_voice::prompt_for(None),
+        prompt: rocinante_voice::prompt_for(None, wake.as_ref().map(|w| w.word())),
         pause_ms: cfg.pause_ms,
     };
+    let voice_file = chosen.map(|v| {
+        (
+            v.name.to_string(),
+            paths.last().cloned().unwrap_or_default(),
+        )
+    });
     let mic_name = mic.name.clone();
     let events = tx.clone();
     let started = tokio::task::spawn_blocking(move || {
@@ -760,6 +929,7 @@ async fn start_voice(
                 ListenerEvent::Hearing => VoiceMsg::Hearing,
                 ListenerEvent::Transcribing => VoiceMsg::Transcribing,
                 ListenerEvent::Heard(text) => VoiceMsg::Heard(text),
+                ListenerEvent::HeardOverReply(text) => VoiceMsg::HeardOverReply(text),
                 ListenerEvent::Ignored => VoiceMsg::Ignored,
                 ListenerEvent::Muted => VoiceMsg::Muted,
                 ListenerEvent::Failed(why) => VoiceMsg::Failed(format!("/talk stopped: {why}")),
@@ -771,14 +941,31 @@ async fn start_voice(
     // The voice: a failure here leaves listening on, replies on screen.
     let speaker = match speakers {
         Some(out) => {
-            let phonon = dir.join(models::PHONON_DIR);
+            let (engine, name) = match cloud {
+                Some((api, v)) => (
+                    rocinante_voice::Engine::ElevenLabs {
+                        api,
+                        voice_id: v.id,
+                    },
+                    format!("{} with ElevenLabs ({})", out.name, v.name),
+                ),
+                None => (
+                    rocinante_voice::Engine::Phonon {
+                        model_dir: dir.join(models::PHONON_DIR),
+                        voice: voice_file,
+                    },
+                    out.name.clone(),
+                ),
+            };
             let events = tx.clone();
-            let name = out.name.clone();
             let loaded = tokio::task::spawn_blocking(move || {
-                rocinante_voice::Speaker::start(&phonon, &out, move |event| {
+                rocinante_voice::Speaker::start(engine, &out, move |event| {
                     let msg = match event {
                         rocinante_voice::SpeakerEvent::Speaking => VoiceMsg::Speaking,
                         rocinante_voice::SpeakerEvent::Done => VoiceMsg::SpeechDone,
+                        rocinante_voice::SpeakerEvent::Failed(why) => {
+                            VoiceMsg::Notice(format!("🔇 couldn't read the reply aloud: {why}"))
+                        }
                     };
                     let _ = events.send(VoiceIn::Ui { generation, msg });
                 })
@@ -803,11 +990,269 @@ async fn start_voice(
                     listener,
                     mic: mic_name,
                     speaker,
+                    wake,
+                    awake_secs: cfg.awake_secs,
+                    fillers: cfg.fillers,
+                    interrupt: cfg.interrupt,
                 }),
             });
         }
         Ok(Err(e)) => ui(VoiceMsg::Failed(format!("/talk could not start: {e}"))),
         Err(e) => ui(VoiceMsg::Failed(format!("/talk could not start: {e}"))),
+    }
+}
+
+/// `/talk voices`: every voice, the chosen one marked.
+#[cfg(feature = "voice")]
+fn voice_list(current: Option<&str>) -> String {
+    use rocinante_voice::voices::{DEFAULT, VOICES};
+    let current = current
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(DEFAULT);
+    let mark = |name: &str| {
+        if name.eq_ignore_ascii_case(current) {
+            " ← yours"
+        } else {
+            ""
+        }
+    };
+    let mut out = String::from(
+        "🔊 Voices replies can be read in. `/talk voice <name>` plays a line in that voice and \
+         keeps it (each is a 256 KB download the first time).\n\n",
+    );
+    for v in VOICES {
+        out.push_str(&format!(
+            "- **{}** — {}{}\n",
+            v.name,
+            v.description,
+            mark(v.name)
+        ));
+    }
+    out.push_str(
+        "\nMore voices and accents: ElevenLabs, with `[voice] tts = \"elevenlabs\"` and \
+         `ELEVENLABS_API_KEY` set (the reply text is sent to ElevenLabs and uses your credits).\n",
+    );
+    out
+}
+
+/// The ElevenLabs connection and voice `[voice]` asks for, and a note
+/// when the key can't list voices.
+#[cfg(feature = "voice")]
+async fn connect_cloud(
+    cfg: &rocinante_core::config::VoiceConfig,
+) -> Result<
+    (
+        rocinante_voice::elevenlabs::ElevenLabs,
+        rocinante_voice::elevenlabs::CloudVoice,
+        Option<String>,
+    ),
+    String,
+> {
+    use rocinante_voice::elevenlabs::{self, ElevenLabs};
+    let api = ElevenLabs::from_env(&cfg.elevenlabs_model)?;
+    let (voice, note) = elevenlabs::resolve(&api, cfg.elevenlabs_voice.as_deref()).await?;
+    Ok((api, voice, note))
+}
+
+/// `/talk voices` with `tts = "elevenlabs"`: the voices in the library.
+#[cfg(feature = "voice")]
+async fn list_cloud_voices(
+    cfg: rocinante_core::config::VoiceConfig,
+    tx: mpsc::UnboundedSender<VoiceIn>,
+) {
+    use rocinante_voice::elevenlabs::{self, ElevenLabs};
+    let listed = async {
+        let api = ElevenLabs::from_env(&cfg.elevenlabs_model)?;
+        api.voices().await
+    }
+    .await;
+    let text = match listed {
+        Err(why) if why.contains("voices_read") => format!(
+            "🔊 {why}. Replies can still be read aloud: `/talk voice <voice ID>` (the ID is \
+             under the voice's ⋯ menu in the ElevenLabs voice library) picks one without \
+             listing; with none set they're read in {}.",
+            rocinante_voice::elevenlabs::FALLBACK_VOICE.1
+        ),
+        Err(why) => format!("🔊 {why}"),
+        Ok(voices) => {
+            let yours = elevenlabs::pick(&voices, cfg.elevenlabs_voice.as_deref())
+                .ok()
+                .map(|v| v.id.clone());
+            let mut out = format!(
+                "🔊 Your ElevenLabs voices ({}). `/talk voice <name>` plays a line in that voice \
+                 and keeps it; voices you add to your library on elevenlabs.io appear here.\n\n",
+                voices.len()
+            );
+            for v in &voices {
+                let mark = if Some(&v.id) == yours.as_ref() {
+                    " ← yours"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("- **{}** — {}{mark}\n", v.name, v.summary()));
+            }
+            out.push_str(
+                "\nPhonon's own voices, on this machine: `[voice] tts = \"phonon\"` (the default).\n",
+            );
+            out
+        }
+    };
+    let _ = tx.send(VoiceIn::Notice(text));
+}
+
+/// `/talk voice <name>` with `tts = "elevenlabs"`: find the voice, save it
+/// as `[voice] elevenlabs_voice`, and switch to it (or play a sample).
+#[cfg(feature = "voice")]
+async fn choose_cloud_voice(
+    name: String,
+    cfg: rocinante_core::config::VoiceConfig,
+    tx: mpsc::UnboundedSender<VoiceIn>,
+) {
+    use rocinante_voice::elevenlabs::{self, ElevenLabs};
+    let notice = |text: String| {
+        let _ = tx.send(VoiceIn::Notice(text));
+    };
+    let found = async {
+        let api = ElevenLabs::from_env(&cfg.elevenlabs_model)?;
+        let (voice, _) = elevenlabs::resolve(&api, Some(&name)).await?;
+        Ok::<_, String>((api, voice))
+    }
+    .await;
+    let (api, voice) = match found {
+        Ok(found) => found,
+        Err(why) => return notice(format!("🔊 {why}")),
+    };
+    let short = voice
+        .name
+        .split([' ', '-', ','])
+        .next()
+        .unwrap_or(&voice.name)
+        .to_string();
+    match rocinante_core::local_models::save_voice("elevenlabs_voice", Some(&voice.name)) {
+        Ok(_) => notice(format!(
+            "🔊 replies are read in ElevenLabs' {} from now on (saved as \
+             `[voice] elevenlabs_voice`)",
+            voice.name
+        )),
+        Err(e) => notice(format!("🔊 couldn't save the voice: {e}")),
+    }
+    let _ = tx.send(VoiceIn::VoiceChosen {
+        choice: rocinante_voice::VoiceChoice::ElevenLabs(voice.id.clone()),
+        line: if voice.name == voice.id {
+            "Hi. This is how I'll read your replies.".to_string()
+        } else {
+            format!("Hi, I'm {short}. This is how I'll read your replies.")
+        },
+        cloud: Some(api),
+    });
+}
+
+/// `/talk voice <name>`: fetch the voice, save it as `[voice] voice`, and
+/// hand it to the event loop to switch to (or preview).
+#[cfg(feature = "voice")]
+async fn choose_voice(name: String, tx: mpsc::UnboundedSender<VoiceIn>) {
+    use rocinante_voice::{models, voices};
+    let notice = |text: String| {
+        let _ = tx.send(VoiceIn::Notice(text));
+    };
+    let (voice, line) = if name.eq_ignore_ascii_case(voices::DEFAULT) {
+        (
+            None,
+            "Hi. This is Phonon's own voice, and how I'll read your replies.".to_string(),
+        )
+    } else {
+        let Some(v) = voices::find(&name) else {
+            return notice(format!(
+                "🔊 there's no voice called “{name}” — `/talk voices` lists them"
+            ));
+        };
+        let Some(dir) = models::dir() else {
+            return notice("🔊 no home directory to keep voices in".into());
+        };
+        match models::fetch(&dir, &v.file, |_, _| {}).await {
+            Ok(path) => (
+                Some((v.name.to_string(), path)),
+                format!("Hi, I'm {}. This is how I'll read your replies.", v.name),
+            ),
+            Err(e) => return notice(format!("🔊 couldn't download the voice {}: {e}", v.name)),
+        }
+    };
+    let saved = voice.as_ref().map(|(n, _)| n.as_str());
+    match rocinante_core::local_models::save_voice("voice", saved) {
+        Ok(_) => notice(format!(
+            "🔊 replies are read in {} from now on (saved as `[voice] voice`)",
+            saved.unwrap_or("Phonon's own voice")
+        )),
+        Err(e) => notice(format!("🔊 couldn't save the voice: {e}")),
+    }
+    let _ = tx.send(VoiceIn::VoiceChosen {
+        choice: rocinante_voice::VoiceChoice::Phonon(voice),
+        line,
+        cloud: None,
+    });
+}
+
+/// Say `line` in `choice` with /talk off (or on the other engine): start a
+/// speaker for one sentence.
+#[cfg(feature = "voice")]
+async fn preview_voice(
+    choice: rocinante_voice::VoiceChoice,
+    cloud: Option<rocinante_voice::elevenlabs::ElevenLabs>,
+    line: String,
+    tx: mpsc::UnboundedSender<VoiceIn>,
+) {
+    use rocinante_voice::{Engine, SpeakerEvent, VoiceChoice, models};
+    let notice = |text: String| {
+        let _ = tx.send(VoiceIn::Notice(text));
+    };
+    let out = match tokio::task::spawn_blocking(rocinante_voice::find_speakers).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(why)) => return notice(format!("🔇 can't play a sample: {why}")),
+        Err(_) => return,
+    };
+    let engine = match (choice, cloud) {
+        (VoiceChoice::ElevenLabs(voice_id), Some(api)) => Engine::ElevenLabs { api, voice_id },
+        (VoiceChoice::ElevenLabs(_), None) => return,
+        (VoiceChoice::Phonon(voice), _) => {
+            let Some(dir) = models::dir() else { return };
+            if models::missing_bytes(&dir, &models::PHONON) > 0 {
+                notice(format!(
+                    "🔊 downloading the voice model ({}) for the sample",
+                    models::megabytes(models::missing_bytes(&dir, &models::PHONON))
+                ));
+            }
+            for file in models::PHONON {
+                if let Err(e) = models::fetch(&dir, &file, |_, _| {}).await {
+                    return notice(format!("🔊 couldn't download the voice model: {e}"));
+                }
+            }
+            Engine::Phonon {
+                model_dir: dir.join(models::PHONON_DIR),
+                voice,
+            }
+        }
+    };
+    let played = tokio::task::spawn_blocking(move || {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let speaker = rocinante_voice::Speaker::start(engine, &out, move |event| match event {
+            SpeakerEvent::Done => {
+                let _ = done_tx.send(Ok(()));
+            }
+            SpeakerEvent::Failed(why) => {
+                let _ = done_tx.send(Err(why));
+            }
+            SpeakerEvent::Speaking => {}
+        })?;
+        speaker.say(line);
+        match done_rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(result) => result,
+            Err(_) => Ok(()),
+        }
+    })
+    .await;
+    if let Ok(Err(e)) = played {
+        notice(format!("🔊 couldn't play the sample: {e}"));
     }
 }
 

@@ -27,3 +27,4 @@ pub mod skills;
 pub mod state;
 pub mod toolbox;
 pub mod tools;
+pub mod wake;

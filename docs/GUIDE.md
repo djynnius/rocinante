@@ -85,7 +85,7 @@ adapts instead of stalling.
 | `/model` | open the model picker overlay (↑↓ move, Enter switch, Esc close); rows read `model  (alias)` |
 | `/model <n\|name\|provider/model>` | hot-switch the main model directly, context preserved |
 | `/localmodel` | pick a GGUF model from your model folder — run in-process by the embedded llama.cpp (asks for the folder the first time); `/localmodel <name\|path.gguf>` switches directly, `/localmodel alias <alias> <model>` saves an alias, `/localmodel dir [path]` changes the folder (see Local models) |
-| `/talk [name]` | hands-free voice: speak, a short pause sends it, and replies are read aloud (`/talk Donald` tells the model who is talking; `/talk quiet` / `/talk aloud` switch the spoken replies; `/talk` again or `/talk off` stops — see Talking) |
+| `/talk [name]` | hands-free voice: say “Roci”, then speak; a short pause sends it, and replies are read aloud (`/talk Donald` tells the model who is talking; `/talk quiet` / `/talk aloud` switch the spoken replies; `/talk voices` / `/talk voice <name>` choose the voice; `/talk wake <word>` teaches a new wake word; `/talk` again or `/talk off` stops — see Talking) |
 | `/mode normal\|auto\|plan` | switch permission mode |
 | `/think on\|off` | extended thinking (dim reasoning stream) |
 | `/effort [low\|medium\|high]` | reasoning-effort tier (bare shows current; default `high`) |
@@ -235,9 +235,18 @@ which ones it opens.
 ## Talking (voice input)
 
 `/talk` lets you speak to Rocinante instead of typing, and hear it answer.
-It listens hands-free: talk normally, and when you pause for a moment what
-you said is transcribed and sent as your message, marked 🎙 in the
-transcript. Replies appear on screen as usual and are also read aloud.
+It listens hands-free: say **“Roci”** to get its attention, then talk
+normally; when you pause for a moment what you said is transcribed and sent
+as your message, marked 🎙 in the transcript. Replies appear on screen as
+usual and are also read aloud. The microphone is only ever open while
+`/talk` is on.
+
+**The wake word.** Nothing you say is sent until Rocinante hears “Roci”.
+Say it on its own and it chimes and listens, or say it first: “Roci, run
+the tests” sends “Run the tests”. After that the conversation stays open:
+you don't need “Roci” again until about 30 seconds pass with no one
+speaking and nothing running. The status line shows `🎙 say “Roci”` while
+it waits. (Saying “Rocinante” works too.)
 
 **Tell it who's talking.** `/talk Donald` starts listening and tells the
 model it is talking with Donald by voice; it addresses Donald by name.
@@ -254,7 +263,8 @@ embedded llama.cpp (on a Mac it uses the GPU), and the voice is Phonon,
 Gradium's small open text-to-speech model (31M parameters, Apache-2.0),
 built in as well.
 
-**While it listens** the status line shows `🎙 Donald listening`, then
+**While it listens** (in a conversation) the status line shows
+`🎙 Donald listening`, then
 `● Donald speaking` while you talk and `🎙 transcribing…` for the moment it
 takes to turn your words into text. Anything you say while Rocinante is
 still working waits and goes out, in one message, as soon as the turn ends
@@ -268,12 +278,67 @@ the rest arrives. Phonon is light — about ten times faster than real time
 on a single CPU core — so it keeps up on older machines too. Code blocks and
 tables are not read out (it says they are on screen), and markdown, links
 and URLs are smoothed into speech. The status line shows `🔊 replying aloud
-· Esc stops`: Esc stops the reply being read (and cancels a running turn,
-as always), and typing a new message stops it too. The microphone pauses
-while Rocinante speaks, so it never hears itself, and listens again a
-moment after. `/talk quiet` keeps replies on screen only; `/talk aloud`
-reads them out again. With no speakers (or `[voice] speak = false`),
-`/talk` listens and replies stay on screen.
+· say “Roci” or Esc stops`.
+
+**Interrupting.** Say “Roci” while a reply is being read out: it stops at
+once (a running turn is cancelled too, as with Esc), chimes, and listens
+for what you want instead. Esc and typing a new message stop it as well.
+While it speaks, the microphone listens only for the wake word: it hears
+the reply too, so nothing else you say then is sent. `/talk quiet` keeps
+replies on screen only; `/talk aloud` reads them out again. With no
+speakers (or `[voice] speak = false`), `/talk` listens and replies stay on
+screen.
+
+**While it thinks.** If a spoken message gets no reply within a couple
+of seconds, Rocinante says so: “Hmm, let me think about that for a
+moment”, or “Give me a moment, let me look into that” once it has started
+reading files or running commands. In a long turn that has been quiet
+for half a minute it adds “Still working on it”, once. These lines show
+in the transcript too, and never play over a reply. Ask “Roci, are you
+done?” (or “still working?”, “how's it going?”, “any update?”…) while
+it works and it answers at once, “Please give me a moment, I'm still on
+it. I'm reading app.rs right now”, and carries on. Anything else you say
+mid-turn is still sent when the turn finishes. `[voice] fillers = false`
+turns the thinking lines off; questions are answered either way.
+
+**Choosing a voice.** `/talk voices` lists the four voices replies can be
+read in, each with a short description: Zoey and Easton (American), Maeve
+and Alfie (British). `/talk voice Maeve` says a line in Maeve's voice and
+keeps it: it is saved
+as `[voice] voice` in `~/.rocinante/config.toml`, and if `/talk` is on the
+next reply is already in it. Try as many as you like; the last one stays.
+`/talk voice default` goes back to Phonon's own voice. Each voice is a
+256 KB download the first time, checked against a pinned SHA-256 hash.
+
+**ElevenLabs voices.** For more voices and accents (Australian, Irish,
+Indian, Nigerian…, or a voice you cloned), replies can be read by
+ElevenLabs instead. Phonon stays the default; opt in with
+`[voice] tts = "elevenlabs"` and an `ELEVENLABS_API_KEY` in your
+environment. `/talk voices` then lists the voices in your ElevenLabs
+library (add more from their voice library on elevenlabs.io), and
+`/talk voice Sarah` plays a line and saves it as
+`[voice] elevenlabs_voice`. Things to know:
+
+- The text of each reply read aloud is sent to ElevenLabs and uses your
+  credits (charged per character); `/talk quiet` stops it. What you say
+  never leaves your machine: listening is still local.
+- Each sentence starts a few hundred milliseconds later than with Phonon,
+  and it needs the internet. If the key is missing or ElevenLabs can't be
+  reached when `/talk` starts, Phonon reads the replies instead.
+- A restricted API key needs the text-to-speech permission. Without
+  `voices_read` it can't list voices or find them by name: replies are
+  read in George (one of ElevenLabs' own), or set `elevenlabs_voice` to a
+  voice ID.
+- `elevenlabs_model` picks the model: `eleven_flash_v2_5` (the default)
+  is the fastest and cheapest.
+
+**Your own wake word.** `/talk wake Jarvis` (with `/talk` on) teaches a new
+word: say it three times, pausing after each. Rocinante keeps how whisper
+heard you (“Jarvis”, “Travis”…), so your pronunciation wakes it, and saves
+the word to your config. `/talk wake Roci` relearns the default the same
+way, which helps if “Roci” is often missed. `/talk wake` shows the current
+word; `/talk wake off` turns the wake word off, so everything heard is sent
+as before (and Esc is then the only way to stop a reply).
 
 **What the model is told.** While `/talk` is on, the system prompt says the
 messages are speech transcripts — expect misheard words, missing
@@ -302,6 +367,15 @@ in the answer. `/talk off` removes the note.
 stt_model = "base.en"   # tiny.en (fastest, older machines) | base.en | small.en (most accurate)
 pause_ms = 800          # quiet that ends what you said; raise it if /talk sends too soon
 speak = true            # read replies aloud when there are speakers
+voice = "Maeve"         # Zoey | Easton | Maeve | Alfie; unset = Phonon's own
+tts = "phonon"          # phonon (on this machine) | elevenlabs (needs ELEVENLABS_API_KEY)
+# elevenlabs_voice = "Sarah"   # with tts = "elevenlabs": a name or voice ID from your library
+# elevenlabs_model = "eleven_flash_v2_5"
+wake_word = "Roci"      # "" = no wake word: everything heard is sent
+# wake_aliases = ["travis"]   # how whisper writes it for you; /talk wake fills this in
+awake_secs = 30         # quiet after which the wake word is needed again
+interrupt = true        # saying the wake word stops a reply being read aloud
+fillers = true          # "let me think about that" while a spoken message's turn is quiet
 ```
 
 `base.en` (60 MB) transcribes a sentence in well under a second on a laptop
@@ -498,6 +572,13 @@ auto_install = "ask"      # ask | never | always (always only in auto mode)
 stt_model = "base.en"     # tiny.en | base.en | small.en
 pause_ms = 800            # quiet (ms) that ends what you said
 speak = true              # read replies aloud (Phonon) when there are speakers
+# voice = "Maeve"         # Zoey | Easton | Maeve | Alfie; unset = Phonon's own
+tts = "phonon"            # phonon | elevenlabs (ELEVENLABS_API_KEY; sends reply text)
+# elevenlabs_voice = "Sarah"  # name or voice ID from your ElevenLabs library
+wake_word = "Roci"        # "" = off; /talk wake <word> teaches another
+awake_secs = 30           # quiet before the wake word is needed again
+interrupt = true          # the wake word stops a reply being read aloud
+fillers = true            # "one moment" lines while a spoken turn thinks
 
 [browser]                 # see Looking at your pages
 enabled = true            # offer the browser tool when Chrome/Edge/Brave is installed
@@ -1058,6 +1139,12 @@ you can remove the install dir from your PATH (the uninstall prints where).
   the mic, or switch to `stt_model = "small.en"`. **It is slow on an older
   machine**: `stt_model = "tiny.en"`. **It reads too much out**:
   `/talk quiet` for this session, `[voice] speak = false` for good.
+  **ElevenLabs says the key lacks a permission**: turn it on for that key
+  on elevenlabs.io (text-to-speech to speak, `voices_read` to list and
+  name voices). **It doesn't react to “Roci”**: `/talk wake Roci` teaches it how you say
+  it; or pick a word with clearer sounds (`/talk wake Jarvis`). **It wakes
+  when you didn't call it**: choose a less common word, or lower
+  `awake_secs` so conversations close sooner.
 - **The agent has no `browser` tool**: no Chrome, Chromium, Edge or Brave
   was found. Install one, or point `[browser] path` at it. (A snap-packaged
   Chromium may not be allowed to use its profile under `~/.rocinante`; if it

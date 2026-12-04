@@ -4,13 +4,14 @@
 //!
 //! Downloads the Phonon files into ~/.rocinante/voice on first run. The text
 //! goes through the same markdown-to-sentences step as replies do.
+//! `VOICE=Maeve` reads it in a catalog voice (see `/talk voices`).
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rocinante_voice::models;
 use rocinante_voice::speech_text::Splitter;
-use rocinante_voice::{Speaker, SpeakerEvent};
+use rocinante_voice::{Engine, Speaker, SpeakerEvent};
+use rocinante_voice::{models, voices};
 
 #[tokio::main]
 async fn main() {
@@ -27,9 +28,23 @@ async fn main() {
             .await
             .expect("download");
     }
+    let voice = match std::env::var("VOICE") {
+        Ok(name) => {
+            let v = voices::find(&name).unwrap_or_else(|| panic!("no voice {name}"));
+            let path = models::fetch(&dir, &v.file, |_, _| {})
+                .await
+                .expect("voice download");
+            Some((v.name.to_string(), path))
+        }
+        Err(_) => None,
+    };
     let t0 = Instant::now();
     let (tx, rx) = mpsc::channel();
-    let speaker = Speaker::start(&dir.join(models::PHONON_DIR), &speakers, move |e| {
+    let engine = Engine::Phonon {
+        model_dir: dir.join(models::PHONON_DIR),
+        voice,
+    };
+    let speaker = Speaker::start(engine, &speakers, move |e| {
         let _ = tx.send(e);
     })
     .expect("start");
@@ -50,6 +65,7 @@ async fn main() {
                 println!("{:?}: done", t0.elapsed());
                 break;
             }
+            Ok(SpeakerEvent::Failed(why)) => panic!("{why}"),
             Err(_) => panic!("no Done within 60 s"),
         }
     }

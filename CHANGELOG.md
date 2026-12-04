@@ -6,9 +6,33 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-NVIDIA's hosted models as a way in without Ollama.
+NVIDIA's hosted models as a way in without Ollama, and `/talk` grows a
+wake word, voices, and manners while it thinks.
 
 ### Added
+- **A wake word for `/talk`.** Nothing you say is sent until Rocinante
+  hears “Roci” (“Roci, run the tests” sends “Run the tests”); the
+  conversation then stays open until about 30 seconds pass with nobody
+  speaking and nothing running. Saying “Roci” while a reply is read aloud
+  stops it and listens for what you want instead. `/talk wake Jarvis`
+  teaches your own word (say it three times); `/talk wake off` sends
+  everything heard, as before.
+- **Voices.** `/talk voices` lists four voices to read replies in (Zoey and
+  Easton, American; Maeve and Alfie, British); `/talk voice Maeve` plays a
+  line and keeps it as `[voice] voice`.
+- **ElevenLabs, optionally.** `[voice] tts = "elevenlabs"` with
+  `ELEVENLABS_API_KEY` reads replies in any voice from your ElevenLabs
+  library. The reply text is sent to ElevenLabs and uses your credits;
+  listening stays on this machine, and Phonon takes over if ElevenLabs
+  can't be reached.
+- **No awkward silences.** If a spoken message gets no reply within a
+  couple of seconds, Rocinante says so (“Hmm, let me think about that for a
+  moment”, or “Give me a moment, let me look into that” once it is reading
+  files or running commands), and in a long quiet turn adds “Still working
+  on it” once. Ask “Roci, are you done?” mid-turn and it answers at once
+  (“Please give me a moment, I'm still on it. I'm reading app.rs right
+  now”) without stopping. `[voice] fillers = false` turns the thinking
+  lines off.
 - **Start on NVIDIA when Ollama isn't there.** With `NVIDIA_API_KEY` set
   (free from build.nvidia.com), Rocinante switches on an `nvidia` provider
   by itself, like it does for the other cloud keys. On a first launch where

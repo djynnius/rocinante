@@ -1,6 +1,12 @@
 //! The listening loop: microphone → voice activity → utterances → whisper →
 //! text. One worker thread runs both models; the microphone feeds it over a
 //! channel, so audio keeps buffering while a sentence is transcribed.
+//!
+//! While a reply is read aloud the listener can watch for the wake word
+//! instead ([`Listener::set_interrupting`]): the microphone also hears the
+//! reply, so there are no pauses to cut utterances at. It transcribes the
+//! last two seconds once a second, whenever there is speech, and reports
+//! the text as [`ListenerEvent::HeardOverReply`] for the caller to search.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +41,9 @@ pub enum ListenerEvent {
     Transcribing,
     /// What was said.
     Heard(String),
+    /// Words heard while interrupting (a reply playing): a two-second clip,
+    /// usually the reply's own echo; the caller looks for the wake word.
+    HeardOverReply(String),
     /// Something speech-like that held no words (a cough, a door).
     Ignored,
     /// Seconds of pure digital silence: the microphone is muted, or (macOS)
@@ -48,6 +57,7 @@ pub enum ListenerEvent {
 pub struct Listener {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    interrupting: Arc<AtomicBool>,
     prompt: Arc<Mutex<String>>,
     capture: Option<Capture>,
     worker: Option<JoinHandle<()>>,
@@ -56,6 +66,14 @@ pub struct Listener {
 /// Exactly-zero audio for this long means the input is muted, not quiet:
 /// a real microphone always has some noise.
 const MUTED_AFTER: usize = SAMPLE_RATE as usize * 3;
+
+/// While interrupting: the clip transcribed, and how often. The clips
+/// overlap, so a short word is whole in at least one of them.
+const CLIP: usize = SAMPLE_RATE as usize * 2;
+const CLIP_EVERY: usize = SAMPLE_RATE as usize;
+
+/// Voice-activity probability that counts as speech in a clip.
+const CLIP_SPEECH: f32 = 0.5;
 
 impl Listener {
     /// Load both models and open the microphone. Blocking (the models take
@@ -93,9 +111,15 @@ impl Listener {
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
+        let interrupting = Arc::new(AtomicBool::new(false));
         let prompt = Arc::new(Mutex::new(opts.prompt));
         let worker = {
-            let (stop, paused, prompt) = (stop.clone(), paused.clone(), prompt.clone());
+            let (stop, paused, interrupting, prompt) = (
+                stop.clone(),
+                paused.clone(),
+                interrupting.clone(),
+                prompt.clone(),
+            );
             let cfg = EndpointConfig::default().with_pause_ms(opts.pause_ms);
             std::thread::Builder::new()
                 .name("rocinante-listen".into())
@@ -107,13 +131,14 @@ impl Listener {
                         prompt,
                         events: Box::new(events),
                     }
-                    .run(rx, &stop, &paused)
+                    .run(rx, &stop, &paused, &interrupting)
                 })
                 .map_err(|e| format!("cannot start the listening thread: {e}"))?
         };
         Ok(Self {
             stop,
             paused,
+            interrupting,
             prompt,
             capture,
             worker: Some(worker),
@@ -123,6 +148,13 @@ impl Listener {
     /// Ignore the microphone (true) or listen again (false).
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Watch for the wake word over a reply being read aloud (true), or go
+    /// back to cutting utterances at pauses (false). Either way, what was
+    /// heard before the switch is dropped (it was the reply's echo).
+    pub fn set_interrupting(&self, on: bool) {
+        self.interrupting.store(on, Ordering::Relaxed);
     }
 
     /// Change whisper's spelling hints (e.g. a new speaker name).
@@ -155,10 +187,18 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, rx: mpsc::Receiver<Vec<f32>>, stop: &AtomicBool, paused: &AtomicBool) {
+    fn run(
+        mut self,
+        rx: mpsc::Receiver<Vec<f32>>,
+        stop: &AtomicBool,
+        paused: &AtomicBool,
+        interrupting: &AtomicBool,
+    ) {
         let mut pending: Vec<f32> = Vec::new();
         let mut zeros = 0usize;
         let mut mute_check_done = false;
+        let mut clip = Clip::default();
+        let mut was_interrupting = false;
         loop {
             let chunk = match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(chunk) => chunk,
@@ -183,6 +223,22 @@ impl Worker {
                 if self.endpointer.is_speaking() {
                     self.endpointer.reset();
                     self.vad.reset();
+                }
+                continue;
+            }
+            // Switching modes drops what was heard so far: the reply's echo.
+            let now_interrupting = interrupting.load(Ordering::Relaxed);
+            if now_interrupting != was_interrupting {
+                was_interrupting = now_interrupting;
+                pending.clear();
+                clip = Clip::default();
+                self.endpointer.reset();
+                self.vad.reset();
+            }
+            if now_interrupting {
+                if let Err(e) = self.interrupt_step(&chunk, &rx, &mut clip) {
+                    (self.events)(ListenerEvent::Failed(e));
+                    return;
                 }
                 continue;
             }
@@ -229,6 +285,50 @@ impl Worker {
         }
     }
 
+    /// One chunk while interrupting: keep the last two seconds and, once a
+    /// second, transcribe them when they hold speech.
+    fn interrupt_step(
+        &mut self,
+        chunk: &[f32],
+        rx: &mpsc::Receiver<Vec<f32>>,
+        clip: &mut Clip,
+    ) -> Result<(), String> {
+        clip.push(chunk);
+        let usable = clip.unscored.len() / WINDOW * WINDOW;
+        if usable > 0 {
+            let windows: Vec<f32> = clip.unscored.drain(..usable).collect();
+            let probs = self.vad.probs(&windows)?;
+            if probs.iter().any(|&p| p >= CLIP_SPEECH) {
+                clip.speech_at = clip.seen;
+            }
+        }
+        if clip.since_check < CLIP_EVERY {
+            return Ok(());
+        }
+        clip.since_check = 0;
+        // Speech within the clip's span, else nothing to look at.
+        if clip.seen.saturating_sub(clip.speech_at) > CLIP || clip.speech_at == 0 {
+            return Ok(());
+        }
+        let prompt = self.prompt.lock().unwrap().clone();
+        let samples: Vec<f32> = clip.recent.iter().copied().collect();
+        match self.whisper.transcribe(&samples, 0, Some(&prompt)) {
+            Ok(t) => {
+                if let Some(text) = filter::clean(&t.text) {
+                    (self.events)(ListenerEvent::HeardOverReply(text));
+                }
+            }
+            Err(e) => tracing::warn!(target: "voice", "transcription failed: {e}"),
+        }
+        // A slow machine falls behind the microphone: skip to the newest
+        // audio rather than answer late.
+        while let Ok(more) = rx.try_recv() {
+            clip.push(&more);
+        }
+        clip.unscored.clear();
+        Ok(())
+    }
+
     fn transcribe(&mut self, samples: &[f32]) -> ListenerEvent {
         let prompt = self.prompt.lock().unwrap().clone();
         match self.whisper.transcribe(samples, 0, Some(&prompt)) {
@@ -244,11 +344,38 @@ impl Worker {
     }
 }
 
-/// Whisper's spelling hints for a conversation with `name`.
-pub fn prompt_for(name: Option<&str>) -> String {
+/// The audio kept while interrupting.
+#[derive(Default)]
+struct Clip {
+    /// The last [`CLIP`] samples.
+    recent: std::collections::VecDeque<f32>,
+    /// Samples not yet scored by the voice-activity model.
+    unscored: Vec<f32>,
+    /// Samples since the last transcription.
+    since_check: usize,
+    /// Samples seen in all, and the count when speech was last scored.
+    seen: usize,
+    speech_at: usize,
+}
+
+impl Clip {
+    fn push(&mut self, chunk: &[f32]) {
+        self.recent.extend(chunk.iter().copied());
+        let over = self.recent.len().saturating_sub(CLIP);
+        self.recent.drain(..over);
+        self.unscored.extend_from_slice(chunk);
+        self.since_check += chunk.len();
+        self.seen += chunk.len();
+    }
+}
+
+/// Whisper's spelling hints for a conversation with `name`, listening for
+/// the wake word `wake` (when there is one).
+pub fn prompt_for(name: Option<&str>, wake: Option<&str>) -> String {
+    let wake = wake.map(|w| format!("{w}, ")).unwrap_or_default();
     match name {
-        Some(name) => format!("Hi Rocinante, it's {name}."),
-        None => "Hi Rocinante.".to_string(),
+        Some(name) => format!("{wake}hi Rocinante, it's {name}."),
+        None => format!("{wake}hi Rocinante."),
     }
 }
 
@@ -257,8 +384,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_names_the_speaker() {
-        assert_eq!(prompt_for(Some("Donald")), "Hi Rocinante, it's Donald.");
-        assert_eq!(prompt_for(None), "Hi Rocinante.");
+    fn prompt_names_the_speaker_and_the_wake_word() {
+        assert_eq!(
+            prompt_for(Some("Donald"), None),
+            "hi Rocinante, it's Donald."
+        );
+        assert_eq!(prompt_for(None, None), "hi Rocinante.");
+        assert_eq!(prompt_for(None, Some("Roci")), "Roci, hi Rocinante.");
+    }
+
+    #[test]
+    fn the_clip_keeps_the_last_two_seconds() {
+        let mut clip = Clip::default();
+        clip.push(&vec![0.1; CLIP]);
+        clip.push(&vec![0.2; CLIP_EVERY]);
+        assert_eq!(clip.recent.len(), CLIP);
+        assert_eq!(clip.recent.front(), Some(&0.1), "half old, half new");
+        assert_eq!(clip.recent.back(), Some(&0.2));
+        assert_eq!(clip.seen, CLIP + CLIP_EVERY);
     }
 }
