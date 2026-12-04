@@ -1,6 +1,6 @@
 ---
 name: rocinante-config
-description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini, bedrock, xai/Grok), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud, reply voice, ElevenLabs voices, wake word). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
+description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini, bedrock, xai/Grok, nvidia), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud, reply voice, ElevenLabs voices, wake word). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
 ---
 
 # Rocinante configuration
@@ -84,6 +84,18 @@ api_key_env = "FILL_IN_ENV_VAR_NAME"   # the NAME of an environment variable, e.
 type = "openai"
 base_url = "https://api.x.ai/v1"
 api_key_env = "XAI_API_KEY"
+```
+
+**Provider — NVIDIA** (hosted models from build.nvidia.com; only needed to change it: setting `NVIDIA_API_KEY` adds it by itself). Model names are `nvidia/<publisher>/<model>`, e.g. `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`:
+
+```toml
+[providers.nvidia]
+type = "openai"
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+
+[models]
+nemotron = { provider = "nvidia", model = "nvidia/nemotron-3.5-super-vl-120b-a12b" }
 ```
 
 **Provider — Amazon Bedrock** (added by itself when AWS credentials exist; add this section only to set the region or the profile):

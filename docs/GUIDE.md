@@ -30,9 +30,24 @@ set model whenever none is remembered, put `model = "<name>"` under
 or `[defaults] model`, otherwise it asks you to pick one. Any cloud key in
 your environment activates that provider automatically and it appears in the
 picker: `ANTHROPIC_API_KEY` (`anthropic/…`), `GEMINI_API_KEY` (`gemini/…`),
-`OPENAI_API_KEY` (`openai/…`), `XAI_API_KEY` (xAI's Grok, `xai/…`) and
+`OPENAI_API_KEY` (`openai/…`), `XAI_API_KEY` (xAI's Grok, `xai/…`),
+`NVIDIA_API_KEY` (NVIDIA's hosted models, `nvidia/<publisher>/<model>`) and
 AWS credentials (`bedrock/…`: a Bedrock API key in
 `AWS_BEARER_TOKEN_BEDROCK`, or IAM keys; see Amazon Bedrock below).
+
+**No Ollama, but an NVIDIA key?** When Ollama isn't running (or has no
+models yet) and `NVIDIA_API_KEY` is set (free at build.nvidia.com), the
+picker first asks which of NVIDIA's hosted models to use. Enter alone takes
+`nvidia/nemotron-3.5-super-vl-120b-a12b`. A bare name is NVIDIA's own
+(`nemotron-3.5-lightning-30b-a3b` means `nvidia/nemotron-3.5-lightning-30b-a3b`);
+other publishers keep their prefix (`meta/llama-3.3-70b-instruct`).
+Rocinante sends the model one tiny request before starting on it. If it
+doesn't answer, the picker says why — no such model, a key NVIDIA turned
+down, too many requests, no network — and asks for the NVIDIA model to
+connect to again; Esc stops a check that is taking too long. Tab skips to
+the model files below (with `--no-tui`, type `local`). The model you pick
+is remembered like any other. NVIDIA's free tier is meant for trying
+models and has request limits, and your prompts and code go to NVIDIA.
 
 **No Ollama?** When Ollama isn't running (or has no models yet), the picker
 works like `/localmodel` instead: it lists the GGUF files in your model
@@ -503,6 +518,11 @@ api_key_env = "OPENROUTER_API_KEY"  # not set → this provider is off, with a w
 type = "openai"
 base_url = "https://api.x.ai/v1"
 api_key_env = "XAI_API_KEY"
+
+[providers.nvidia]        # auto-injected when NVIDIA_API_KEY is set (build.nvidia.com)
+type = "openai"
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
 
 [providers.bedrock]       # Amazon Bedrock; auto-added when AWS credentials are found
 type = "bedrock"

@@ -1,7 +1,8 @@
 # Rocinante
 
 An ironman suit for local models. Rocinante is a terminal coding agent that
-runs an Ollama model or a GGUF file on your machine (picked on first launch,
+runs an Ollama model or a GGUF file on your machine — or, with no Ollama and
+an `NVIDIA_API_KEY`, one of NVIDIA's hosted models (picked on first launch,
 remembered thereafter) as its
 main brain and lets it **delegate subtasks to other models** — local or cloud — through
 configurable subagent profiles. Claude Code-style operation (tools, skills,
@@ -306,8 +307,19 @@ rocinante --model local/Qwen3.5-4B-Q4_0           # a GGUF from your model folde
 
 \* Cloud providers activate automatically when their key is in the
 environment — `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`,
-`XAI_API_KEY` (Grok: `xai/…`) or AWS credentials (Bedrock: `bedrock/…`,
+`XAI_API_KEY` (Grok: `xai/…`), `NVIDIA_API_KEY` (NVIDIA's hosted models:
+`nvidia/<publisher>/<model>`) or AWS credentials (Bedrock: `bedrock/…`,
 with `AWS_REGION` set) — no config file required.
+
+**No Ollama? Start on NVIDIA.** With `NVIDIA_API_KEY` set (a key is free at
+[build.nvidia.com](https://build.nvidia.com)) and Ollama not running, the
+first launch asks which NVIDIA model to use. Enter alone takes
+`nvidia/nemotron-3.5-super-vl-120b-a12b`; type another name to choose
+(`nemotron-3.5-lightning-30b-a3b`, `meta/llama-3.3-70b-instruct`).
+Rocinante checks that the model answers before starting on it and asks
+again if it doesn't; Tab goes to the GGUF files on your machine instead.
+NVIDIA's free tier is for trying models and has request limits, and what
+you send goes to NVIDIA.
 
 Mid-session, `/model` opens a **picker overlay** listing everything
 switchable (config aliases plus every tag your Ollama server reports,
