@@ -4,7 +4,7 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.8.0] — 2026-12-03
 
 NVIDIA's hosted models as a way in without Ollama, and `/talk` grows a
 wake word, voices, and manners while it thinks.
