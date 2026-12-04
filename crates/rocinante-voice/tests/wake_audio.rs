@@ -225,3 +225,41 @@ async fn the_wake_word_across_voices() {
     );
     assert!(woke * 10 >= total * 9, "woke only {woke}/{total}");
 }
+
+/// What whisper writes for a custom wake word (`WAKE`, default "Nkoyo"),
+/// said plainly and over a reply, in every voice: the spellings a custom
+/// word has to survive.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the /talk models in ~/.rocinante/voice"]
+async fn a_custom_wake_word_as_whisper_hears_it() {
+    use rocinante_llama::whisper::Whisper;
+    let word = std::env::var("WAKE").unwrap_or_else(|_| "Nkoyo".into());
+    let mut synth = synth();
+    let mut whisper =
+        Whisper::load(&dir().join(SttModel::Base.file().file), true).expect("whisper");
+    let prompt = prompt_for(None, Some(&word));
+    let reply = {
+        let path = voice_path("Easton").await;
+        synth.add_voice_file("Easton", &path).unwrap();
+        say(
+            &synth,
+            "Easton",
+            "I looked through the project and found three places where the cache is rebuilt.",
+        )
+    };
+    for v in voices::VOICES {
+        let path = voice_path(v.name).await;
+        synth.add_voice_file(v.name, &path).unwrap();
+        let user = say(&synth, v.name, &format!("{word}, stop."));
+        let plain = whisper.transcribe(&user, 0, Some(&prompt)).unwrap().text;
+        // A two-second clip, as the listener takes it: echo, then the word.
+        let mut clip: Vec<f32> = reply[16_000..48_000].iter().map(|s| s * 0.35).collect();
+        for (i, s) in user.iter().enumerate() {
+            if let Some(m) = clip.get_mut(12_000 + i) {
+                *m += s;
+            }
+        }
+        let over = whisper.transcribe(&clip, 0, Some(&prompt)).unwrap().text;
+        println!("{:8} plain: {plain:40} over: {over}", v.name);
+    }
+}

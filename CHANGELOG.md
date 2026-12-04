@@ -4,6 +4,19 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.8.1] — 2026-12-04
+
+A custom `/talk` wake word interrupts replies like “Roci” does.
+
+### Fixed
+- **A custom wake word now stops a reply too.** Over a reply whisper
+  hears less, and wrote “Nkoyo, stop” as “And Kyo, stop”, so only “Roci”
+  (which has a list of measured spellings) interrupted. A word of five
+  letters or more now answers to a one-letter slip (two from eight
+  letters), and a word opening with “N” or “M” before a consonant also
+  answers to the forms without it (“Koyo”, “and Koyo”, “in Koyo”).
+  `ROCINANTE_LOG=voice=debug` logs what was heard over each reply.
+
 ## [1.8.0] — 2026-12-03
 
 NVIDIA's hosted models as a way in without Ollama, and `/talk` grows a

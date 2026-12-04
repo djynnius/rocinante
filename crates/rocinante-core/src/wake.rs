@@ -158,6 +158,9 @@ pub struct WakeWord {
     word: String,
     /// Each form as its normalized words, longest first.
     forms: Vec<Vec<String>>,
+    /// Near misses count too (a custom word: "Roci" has measured spellings
+    /// instead).
+    fuzzy: bool,
 }
 
 impl WakeWord {
@@ -169,7 +172,10 @@ impl WakeWord {
             return None;
         }
         let mut forms: Vec<String> = vec![norm.clone()];
-        if norm == normalize(DEFAULT_WORD) {
+        let fuzzy = norm != normalize(DEFAULT_WORD);
+        if fuzzy {
+            forms.extend(nasal_forms(&norm));
+        } else {
             forms.extend(ROCI_FORMS.iter().map(|f| f.to_string()));
         }
         forms.extend(aliases.iter().map(|a| normalize(a)));
@@ -183,6 +189,7 @@ impl WakeWord {
         Some(Self {
             word: word.trim().to_string(),
             forms,
+            fuzzy,
         })
     }
 
@@ -227,13 +234,73 @@ impl WakeWord {
         normalize(&self.word) == normalize(DEFAULT_WORD)
     }
 
-    /// The length in words of the form that starts at `norm[at]`.
+    /// The length in words of the form that starts at `norm[at]`. A custom
+    /// word also matches a near miss: the next one to three words, run
+    /// together, within a letter of a form of five to seven letters ("Nkoyo"
+    /// heard as "Nkoya" or "N koyo"), or two of a longer one.
     fn form_at(&self, norm: &[String], at: usize) -> Option<usize> {
-        self.forms
+        let exact = self
+            .forms
             .iter()
             .find(|form| norm.get(at..at + form.len()) == Some(form.as_slice()))
-            .map(Vec::len)
+            .map(Vec::len);
+        if exact.is_some() || !self.fuzzy {
+            return exact;
+        }
+        (1..=3).find(|&len| {
+            let Some(span) = norm.get(at..at + len) else {
+                return false;
+            };
+            let heard = span.concat();
+            self.forms.iter().any(|form| {
+                let form = form.concat();
+                let slack = match form.chars().count() {
+                    0..=4 => 0,
+                    5..=7 => 1,
+                    _ => 2,
+                };
+                slack > 0 && edit_distance(&heard, &form) <= slack
+            })
+        })
     }
+}
+
+/// A word that opens with a nasal before a consonant ("Nkoyo", "Ngozi",
+/// "Mbali"): whisper writes the nasal as a word of its own or drops it
+/// ("and Koyo", "in Koyo", "Koyo"), more so over a reply.
+fn nasal_forms(norm: &str) -> Vec<String> {
+    let mut chars = norm.chars();
+    let (Some(first), Some(second)) = (chars.next(), chars.next()) else {
+        return vec![];
+    };
+    let rest = &norm[first.len_utf8()..];
+    let consonant = second.is_alphabetic() && !"aeiouy".contains(second);
+    if !matches!(first, 'n' | 'm') || !consonant || rest.chars().count() < 3 || rest.contains(' ') {
+        return vec![];
+    }
+    std::iter::once(rest.to_string())
+        .chain(
+            ["and", "an", "in", "en", "un", "um", "em", "im"].map(|lead| format!("{lead} {rest}")),
+        )
+        .collect()
+}
+
+/// Levenshtein distance, in characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let next = (diag + usize::from(ca != cb))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
 }
 
 /// Whether `rest` (what followed the wake word) only asks to stop.
@@ -400,6 +467,58 @@ mod tests {
         // Roci's spellings belong to Roci only.
         assert_eq!(w.strip("Rocky, status"), None);
         assert_eq!(w.strip("Rocinante, status"), None);
+    }
+
+    #[test]
+    fn a_custom_word_survives_whispers_near_misses() {
+        let w = WakeWord::new("Nkoyo", &[]).unwrap();
+        // What whisper wrote for "Nkoyo, stop" over a reply.
+        for heard in [
+            "Nkoyo, stop.",
+            "And Koyo, stop.",
+            "And Kyo, stop.",
+            "And Koya, stop.",
+            "In Koyo, stop.",
+            "Koyo stop",
+            "N'Koyo, stop.",
+            "N koyo stop",
+            "Nkoya, stop.",
+            "the cache is rebuilt and Kyo stop",
+        ] {
+            let rest = w.find_anywhere(heard);
+            assert!(rest.as_deref().is_some_and(is_stop), "{heard}: {rest:?}");
+        }
+        assert_eq!(
+            w.strip("And Koyo, run the tests").as_deref(),
+            Some("Run the tests")
+        );
+        // Nothing near it.
+        for heard in [
+            "I looked through the project",
+            "and the cache is rebuilt",
+            "Tokyo",
+            "and you know",
+        ] {
+            assert_eq!(w.find_anywhere(heard), None, "{heard}");
+        }
+    }
+
+    #[test]
+    fn short_custom_words_stay_exact() {
+        let w = WakeWord::new("Nova", &[]).unwrap();
+        assert_eq!(w.find_anywhere("now a stop"), None);
+        assert_eq!(w.find_anywhere("over there"), None);
+        assert_eq!(w.find_anywhere("Nova, stop").as_deref(), Some("Stop"));
+        // Roci keeps its measured spellings and no more.
+        assert_eq!(roci().find_anywhere("Rocko stop"), None);
+    }
+
+    #[test]
+    fn edit_distances() {
+        assert_eq!(edit_distance("nkoyo", "nkoyo"), 0);
+        assert_eq!(edit_distance("andkyo", "andkoyo"), 1);
+        assert_eq!(edit_distance("kyo", "nkoyo"), 2);
+        assert_eq!(edit_distance("", "abc"), 3);
     }
 
     #[test]

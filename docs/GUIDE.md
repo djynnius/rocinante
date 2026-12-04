@@ -350,8 +350,12 @@ library (add more from their voice library on elevenlabs.io), and
 **Your own wake word.** `/talk wake Jarvis` (with `/talk` on) teaches a new
 word: say it three times, pausing after each. Rocinante keeps how whisper
 heard you (“Jarvis”, “Travis”…), so your pronunciation wakes it, and saves
-the word to your config. `/talk wake Roci` relearns the default the same
-way, which helps if “Roci” is often missed. `/talk wake` shows the current
+the word to your config. A word of five letters or more also answers to a
+one-letter slip (two from eight letters), since whisper hears less of it
+over a reply; a word that opens with “N” or “M” before a consonant
+(Nkoyo, Ngozi, Mbali) also answers to “Koyo”, “and Koyo” or “in Koyo”.
+`/talk wake Roci` relearns the default the same way, which helps if “Roci”
+is often missed. `/talk wake` shows the current
 word; `/talk wake off` turns the wake word off, so everything heard is sent
 as before (and Esc is then the only way to stop a reply).
 
@@ -1162,7 +1166,11 @@ you can remove the install dir from your PATH (the uninstall prints where).
   **ElevenLabs says the key lacks a permission**: turn it on for that key
   on elevenlabs.io (text-to-speech to speak, `voices_read` to list and
   name voices). **It doesn't react to “Roci”**: `/talk wake Roci` teaches it how you say
-  it; or pick a word with clearer sounds (`/talk wake Jarvis`). **It wakes
+  it; or pick a word with clearer sounds (`/talk wake Jarvis`). **Your word wakes
+  it but doesn't stop a reply**: start with `ROCINANTE_LOG=voice=debug
+  rocinante`, say it over a reply, and look for `over the reply:` in
+  `~/.rocinante/logs` to see how whisper wrote it; add that spelling to
+  `wake_aliases`. **It wakes
   when you didn't call it**: choose a less common word, or lower
   `awake_secs` so conversations close sooner.
 - **The agent has no `browser` tool**: no Chrome, Chromium, Edge or Brave

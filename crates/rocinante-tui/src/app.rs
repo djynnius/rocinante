@@ -1466,6 +1466,7 @@ impl App {
             && v.wake
                 .as_ref()
                 .is_some_and(|w| w.find_anywhere(text).is_some());
+        tracing::debug!(target: "voice", heard, "over the reply: {text:?}");
         if !heard {
             return vec![];
         }
