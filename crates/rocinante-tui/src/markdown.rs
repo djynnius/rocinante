@@ -9,7 +9,9 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Fenced/inline code color.
+use crate::highlight;
+
+/// Inline code color.
 const CODE: Color = Color::Rgb(0x35, 0xA7, 0xFF);
 /// Bold emphasis color.
 const BOLD: Color = Color::Rgb(0xFF, 0x59, 0x64);
@@ -24,23 +26,30 @@ pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
     }
     let width = width.max(1);
     let mut out = Vec::new();
-    let mut in_fence = false;
+    // An open code fence: its language tag and lines so far.
+    let mut fence: Option<(&str, Vec<&str>)> = None;
     // Consecutive `|`-lines are buffered and flushed as an aligned table.
     let mut table: Vec<&str> = Vec::new();
     for raw in text.split('\n') {
         let trimmed = raw.trim_start();
 
-        // Fenced code: toggle on ```; the fence line (and language tag) is
-        // dropped and inner lines render verbatim, blue, no inline parsing.
+        // Fenced code: the fence lines are dropped and what is between
+        // them is highlighted as a block, with line numbers.
         if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+            match fence.take() {
+                Some((lang, lines)) => out.extend(code_block(lang, &lines, true, width)),
+                None => {
+                    if !table.is_empty() {
+                        out.extend(render_table(&table, width, base));
+                        table.clear();
+                    }
+                    fence = Some((trimmed.trim_start_matches('`').trim(), Vec::new()));
+                }
+            }
             continue;
         }
-        if in_fence {
-            let style = Style::new().fg(CODE);
-            for chunk in hard_wrap(raw, width) {
-                out.push(Line::from(Span::styled(chunk, style)));
-            }
+        if let Some((_, lines)) = &mut fence {
+            lines.push(raw);
             continue;
         }
 
@@ -70,9 +79,171 @@ pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
             out.extend(wrap_styled(content, width, 0, base));
         }
     }
-    // A table that runs to the end of the message still flushes.
+    // A table that runs to the end of the message still flushes, and so
+    // does a code block still streaming in.
     if !table.is_empty() {
         out.extend(render_table(&table, width, base));
+    }
+    if let Some((lang, lines)) = fence {
+        out.extend(code_block(lang, &lines, false, width));
+    }
+    out
+}
+
+/// A fenced code block: highlighted in Monokai on its background, each
+/// line numbered in a gutter; long lines wrap under the gutter. `closed`
+/// is false while the block is still streaming, so its last line may be
+/// partial (and is left out while empty).
+fn code_block(lang: &str, lines: &[&str], closed: bool, width: usize) -> Vec<Line<'static>> {
+    let mut code = lines.join("\n");
+    if closed && !lines.is_empty() {
+        code.push('\n');
+    }
+    let highlighted = highlight::highlight(lang, &code);
+    let digits = highlighted.len().max(1).to_string().len();
+    // "  12 │ ": numbers only when the code keeps a sensible width.
+    let gutter = digits + 4;
+    let numbered = width >= gutter + 20;
+    let room = if numbered { width - gutter } else { width };
+    let bg = Style::new().bg(highlight::BACKGROUND);
+    let number = bg.fg(highlight::GUTTER);
+    let guide = bg.fg(highlight::guide());
+    let levels = indent_levels(&highlighted);
+    let mut out = Vec::new();
+    for (n, runs) in highlighted.iter().enumerate() {
+        let runs = with_guides(runs, levels.depth[n], levels.unit, guide);
+        for (i, chunk) in wrap_runs(&runs, room).into_iter().enumerate() {
+            let mut spans = Vec::new();
+            if numbered {
+                let label = if i == 0 {
+                    format!(" {:>digits$} │ ", n + 1)
+                } else {
+                    format!(" {:>digits$} │ ", "")
+                };
+                spans.push(Span::styled(label, number));
+            }
+            let used: usize = chunk.iter().map(|(t, _)| t.chars().count()).sum();
+            spans.extend(
+                chunk
+                    .into_iter()
+                    .map(|(t, s)| Span::styled(t, s.bg(highlight::BACKGROUND))),
+            );
+            if used < room {
+                spans.push(Span::styled(" ".repeat(room - used), bg));
+            }
+            out.push(Line::from(spans));
+        }
+    }
+    out
+}
+
+/// How a block is indented: its unit (the smallest indent of two or more
+/// spaces, else four) and, per line, the columns of leading space that
+/// get guides. A blank line takes the shallower of its neighbours, so
+/// guides run unbroken through gaps inside a function.
+struct Levels {
+    unit: usize,
+    depth: Vec<usize>,
+}
+
+fn indent_levels(lines: &[highlight::Runs]) -> Levels {
+    let lead: Vec<Option<usize>> = lines
+        .iter()
+        .map(|runs| {
+            let text: String = runs.iter().map(|(t, _)| t.as_str()).collect();
+            let rest = text.trim_start_matches(' ');
+            (!rest.is_empty()).then(|| text.len() - rest.len())
+        })
+        .collect();
+    let unit = lead
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&n| n >= 2)
+        .min()
+        .unwrap_or(4);
+    let depth = (0..lines.len())
+        .map(|i| match lead[i] {
+            Some(n) => n,
+            None => {
+                let before = lead[..i].iter().rev().flatten().next();
+                let after = lead[i + 1..].iter().flatten().next();
+                match (before, after) {
+                    (Some(&a), Some(&b)) => a.min(b),
+                    _ => 0,
+                }
+            }
+        })
+        .collect();
+    Levels { unit, depth }
+}
+
+/// `runs` with a guide in place of the leading space at each indent level
+/// that `depth` columns of indentation fully cover ("        x" with a
+/// unit of four: guides at columns 0 and 4). A blank line is padded out to
+/// `depth` so its guides show.
+fn with_guides(
+    runs: &[(String, Style)],
+    depth: usize,
+    unit: usize,
+    guide: Style,
+) -> Vec<(String, Style)> {
+    let unit = unit.max(1);
+    let text: String = runs.iter().map(|(t, _)| t.as_str()).collect();
+    let lead = text.len() - text.trim_start_matches(' ').len();
+    let blank = lead == text.len();
+    let span = if blank { depth } else { lead.min(depth) };
+    if span < unit {
+        return runs.to_vec();
+    }
+    let mut out: Vec<(String, Style)> = Vec::new();
+    for col in 0..span {
+        if col % unit == 0 && col + unit <= span {
+            out.push(("│".to_string(), guide));
+        } else {
+            match out.last_mut() {
+                Some((t, s)) if *s == guide.fg(highlight::FOREGROUND) => t.push(' '),
+                _ => out.push((" ".to_string(), guide.fg(highlight::FOREGROUND))),
+            }
+        }
+    }
+    // The rest of the line, less the columns the guides took.
+    let mut skip = span.min(lead);
+    for (t, s) in runs {
+        let n = t.chars().count();
+        if skip >= n {
+            skip -= n;
+            continue;
+        }
+        out.push((t.chars().skip(skip).collect(), *s));
+        skip = 0;
+    }
+    out
+}
+
+/// Styled runs cut into lines of at most `width` characters; an empty
+/// line stays one (empty) line.
+fn wrap_runs(runs: &[(String, Style)], width: usize) -> Vec<Vec<(String, Style)>> {
+    let mut out: Vec<Vec<(String, Style)>> = vec![Vec::new()];
+    let mut used = 0;
+    for (text, style) in runs {
+        let mut piece = String::new();
+        for c in text.chars() {
+            if used == width {
+                if !piece.is_empty() {
+                    out.last_mut()
+                        .unwrap()
+                        .push((std::mem::take(&mut piece), *style));
+                }
+                out.push(Vec::new());
+                used = 0;
+            }
+            piece.push(c);
+            used += 1;
+        }
+        if !piece.is_empty() {
+            out.last_mut().unwrap().push((piece, *style));
+        }
     }
     out
 }
@@ -427,18 +598,6 @@ fn assemble(seg: &[(char, Style)], lead: usize, base: Style) -> Line<'static> {
     }
 }
 
-/// Hard wrap (no space breaking) for code-block lines that exceed `width`.
-fn hard_wrap(line: &str, width: usize) -> Vec<String> {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= width {
-        return vec![line.to_string()];
-    }
-    chars
-        .chunks(width)
-        .map(|c| c.iter().collect::<String>())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,13 +705,92 @@ mod tests {
     }
 
     #[test]
-    fn fenced_block_is_verbatim_blue_no_inline() {
-        let lines = render("```rust\n**x** and `y`\n```", 80, Style::new());
-        let s = spans(&lines);
-        assert_eq!(
-            s,
-            vec![("**x** and `y`".into(), Some(CODE), Modifier::empty())]
+    fn fenced_block_is_numbered_and_highlighted_not_inline_parsed() {
+        let lines = render(
+            "```rust\nlet x = 1; // **x**\nfn f() {}\n```",
+            40,
+            Style::new(),
         );
+        let t = text_of(&lines);
+        assert_eq!(t.len(), 2);
+        assert!(t[0].starts_with(" 1 │ let x = 1; // **x**"), "{:?}", t[0]);
+        assert!(t[1].starts_with(" 2 │ fn f() {}"), "{:?}", t[1]);
+        // Painted to the full width on Monokai's background.
+        for line in &lines {
+            assert_eq!(line.width(), 40);
+            assert!(
+                line.spans
+                    .iter()
+                    .all(|s| s.style.bg == Some(highlight::BACKGROUND))
+            );
+        }
+        // Highlighted: more than one colour in the code.
+        let colours: std::collections::HashSet<_> = lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .skip(1)
+            .filter_map(|s| s.style.fg)
+            .collect();
+        assert!(colours.len() > 2, "{colours:?}");
+    }
+
+    #[test]
+    fn long_code_lines_wrap_under_the_gutter() {
+        let code = format!("```\n{}\n```", "x".repeat(60));
+        let t = text_of(&render(&code, 30, Style::new()));
+        assert_eq!(t.len(), 3);
+        assert!(t[0].starts_with(" 1 │ xxxx"));
+        assert!(t[1].starts_with("   │ xxxx"));
+        assert_eq!(t.iter().map(|l| l.matches('x').count()).sum::<usize>(), 60);
+    }
+
+    #[test]
+    fn a_block_still_streaming_shows_what_has_arrived() {
+        let t = text_of(&render("Here:\n```py\nprint(1)\npri", 40, Style::new()));
+        assert_eq!(t[0], "Here:");
+        assert!(t[1].starts_with(" 1 │ print(1)"));
+        assert!(t[2].starts_with(" 2 │ pri"));
+        // Right after a newline: no empty numbered line yet.
+        assert_eq!(
+            text_of(&render("```py\nprint(1)\n", 40, Style::new())).len(),
+            1
+        );
+        // Text after the block is markdown again.
+        let t = text_of(&render("```\na\n```\n**b**", 40, Style::new()));
+        assert_eq!(t.last().unwrap(), "b");
+    }
+
+    #[test]
+    fn indentation_gets_guides() {
+        let code =
+            "```py\ndef f(x):\n    if x:\n        return 1\n\n        pass\n    return 2\n```";
+        let t = text_of(&render(code, 40, Style::new()));
+        let body: Vec<&str> = t.iter().map(|l| l[" 1 │ ".len()..].trim_end()).collect();
+        assert_eq!(
+            body,
+            [
+                "def f(x):",
+                "│   if x:",
+                "│   │   return 1",
+                "│   │",
+                "│   │   pass",
+                "│   return 2",
+            ]
+        );
+        // Two-space code: a guide every two columns; one stray space is no level.
+        let t = text_of(&render("```\na\n  b\n    c\n * d\n```", 40, Style::new()));
+        let body: Vec<&str> = t.iter().map(|l| l[" 1 │ ".len()..].trim_end()).collect();
+        assert_eq!(body, ["a", "│ b", "│ │ c", " * d"]);
+        // Guides are drawn in the guide colour.
+        let lines = render("```\nx\n    y\n```", 40, Style::new());
+        let g = lines[1].spans.iter().find(|s| s.content == "│").unwrap();
+        assert_eq!(g.style.fg, Some(highlight::guide()));
+    }
+
+    #[test]
+    fn narrow_screens_drop_the_numbers() {
+        let t = text_of(&render("```\nabc\n```", 12, Style::new()));
+        assert!(t[0].starts_with("abc"), "{:?}", t[0]);
     }
 
     #[test]

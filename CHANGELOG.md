@@ -4,6 +4,19 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.9.0] — 2026-12-04
+
+Code in replies reads like it does in an editor.
+
+### Added
+- **Code blocks are highlighted, with line numbers.** Fenced code in
+  replies is coloured in Monokai (on Monokai's background) by its
+  language tag, using bat's grammars (Rust, Python, TypeScript, Go, TOML,
+  shell and the rest), each line is numbered in a gutter, and faint indent
+  guides mark each level of nesting (unbroken across blank lines); long
+  lines wrap under the gutter. A block still streaming in is highlighted as it arrives,
+  and blocks already on screen are cached, so the transcript stays smooth.
+
 ## [1.8.1] — 2026-12-04
 
 A custom `/talk` wake word interrupts replies like “Roci” does.

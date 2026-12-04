@@ -157,8 +157,11 @@ turn finishes, Rocinante asks `run next queued question? [y/n]` for each queued
 item in order: `y` runs it, `n` skips to the next, Esc pauses the prompts while
 keeping the queue. (To stop the current turn instead, press Esc while it runs.)
 
-The transcript renders markdown: headers, lists, blockquotes, fenced code,
-inline **bold**/*italic*/`code`/links, and GitHub-style tables (`|…|` rows
+The transcript renders markdown: headers, lists, blockquotes, fenced code
+(highlighted in Monokai from the fence's language tag — ```` ```rust ````,
+```` ```py ````, ```` ```toml ```` and the rest of bat's languages — with
+numbered lines and indent guides; long lines wrap under the numbers, which drop away in a
+very narrow pane), inline **bold**/*italic*/`code`/links, and GitHub-style tables (`|…|` rows
 with a `|---|` separator are drawn as aligned columns with a header rule,
 sized to fit the pane). Extended-thinking output streams dim while the
 model reasons and then disappears once the answer begins — it's never kept

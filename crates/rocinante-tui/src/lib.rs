@@ -4,6 +4,7 @@
 
 mod app;
 mod driver;
+mod highlight;
 mod picker;
 mod view;
 

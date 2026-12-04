@@ -13,6 +13,8 @@ rocinante-core.workspace = true
 rocinante-voice = { workspace = true, optional = true }
 rocinante-providers.workspace = true
 ratatui.workspace = true
+syntect.workspace = true
+two-face.workspace = true
 crossterm.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

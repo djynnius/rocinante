@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.8.1"
+version = "1.9.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/djynnius/rocinante"
@@ -41,6 +41,10 @@ dirs = "6"
 uuid = { version = "1", features = ["v4", "serde"] }
 clap = { version = "4", features = ["derive"] }
 ratatui = "0.30"
+# Code blocks in the transcript: highlighting with bat's syntaxes and
+# themes (Monokai). The pure-Rust regex engine keeps cross builds C-free.
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 # Same crossterm version ratatui re-exports; listed only to turn on its
 # "event-stream" feature (feature unification — code imports ratatui::crossterm).
 crossterm = { version = "0.29", features = ["event-stream"] }
