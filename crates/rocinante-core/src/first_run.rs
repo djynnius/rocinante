@@ -7,13 +7,34 @@
 //! machine, run by the embedded llama.cpp. Either picker can take a folder
 //! or a model file typed by hand, and both warn before quitting with nothing
 //! chosen.
+//!
+//! Without Ollama but with `NVIDIA_API_KEY` set, the first launch asks
+//! first for one of NVIDIA's hosted models (Nemotron by default, free to try
+//! at build.nvidia.com), checks that it answers, and asks again if it
+//! doesn't. The model files stay one key away.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::StreamExt;
+use rocinante_providers::{ChatDelta, ChatRequest, Effort, GenParams, Message, ProviderError};
+
 use crate::config::{Config, ProviderConfig};
 use crate::local_models as lm;
 use crate::provider_factory::{self, ModelEntry};
+
+/// NVIDIA's OpenAI-compatible API (build.nvidia.com's hosted models).
+pub const NVIDIA_BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
+
+/// The NVIDIA model the first launch suggests: Enter alone takes it.
+pub const NVIDIA_DEFAULT_MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+
+/// NVIDIA model IDs are `publisher/model`; a bare name is NVIDIA's own.
+const NVIDIA_PUBLISHER: &str = "nvidia";
+
+/// How long the first launch waits for an NVIDIA model to answer. A large
+/// model on the free tier can take a while to start.
+pub const NVIDIA_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whether this build can run GGUF files itself.
 pub const EMBEDDED_LLAMA: bool = cfg!(feature = "llama");
@@ -59,6 +80,9 @@ pub struct Choices {
     pub local_dir: Option<PathBuf>,
     /// The Ollama address that was asked, for the banner.
     pub ollama_url: Option<String>,
+    /// Ollama unusable and NVIDIA's provider is on (its key is set): the
+    /// provider's name. The picker asks for an NVIDIA model first.
+    pub nvidia: Option<String>,
 }
 
 impl Choices {
@@ -73,21 +97,37 @@ impl Choices {
         self.source != Source::OllamaDown
     }
 
-    /// The line above the list saying why it shows what it shows.
-    pub fn banner(&self) -> Option<String> {
-        let why = match self.source {
-            Source::Ollama => return None,
-            Source::OllamaDown => format!(
+    /// Why Ollama can't be used, or None when it can.
+    fn ollama_problem(&self) -> Option<String> {
+        match self.source {
+            Source::Ollama => None,
+            Source::OllamaDown => Some(format!(
                 "Ollama isn't running{}.",
                 self.ollama_url
                     .as_deref()
                     .map(|u| format!(" at {u}"))
                     .unwrap_or_default()
-            ),
+            )),
             Source::OllamaEmpty => {
-                "Ollama has no models yet (`ollama pull qwen3` adds one).".to_string()
+                Some("Ollama has no models yet (`ollama pull qwen3` adds one).".to_string())
             }
-        };
+        }
+    }
+
+    /// The line above the NVIDIA question, when it is asked.
+    pub fn nvidia_banner(&self) -> Option<String> {
+        self.nvidia.as_ref()?;
+        let why = self.ollama_problem().unwrap_or_default();
+        Some(format!(
+            "{why} Your NVIDIA_API_KEY is set, so Rocinante can run on one of NVIDIA's hosted \
+             models instead. Type the NVIDIA model to use, or press Enter for \
+             {NVIDIA_DEFAULT_MODEL}."
+        ))
+    }
+
+    /// The line above the list saying why it shows what it shows.
+    pub fn banner(&self) -> Option<String> {
+        let why = self.ollama_problem()?;
         let what = if !EMBEDDED_LLAMA {
             " Start Ollama and run rocinante again, or type provider/model.".to_string()
         } else if let (false, Some(dir)) = (self.models.is_empty(), &self.local_dir) {
@@ -122,6 +162,7 @@ pub async fn choices(config: &Config) -> Choices {
             providers,
             local_dir: None,
             ollama_url,
+            nvidia: None,
         };
     }
     let source = match &catalog {
@@ -161,6 +202,118 @@ pub async fn choices(config: &Config) -> Choices {
         providers,
         local_dir,
         ollama_url,
+        nvidia: nvidia_provider(config),
+    }
+}
+
+/// The name of the provider that reaches NVIDIA's hosted models, when it is
+/// on (Rocinante adds `nvidia` by itself when `NVIDIA_API_KEY` is set; a
+/// config may name its own).
+pub fn nvidia_provider(config: &Config) -> Option<String> {
+    let is_nvidia = |p: &ProviderConfig| {
+        matches!(p, ProviderConfig::Openai { base_url, .. }
+            if base_url.contains("integrate.api.nvidia.com"))
+    };
+    if config
+        .providers
+        .get(NVIDIA_PUBLISHER)
+        .is_some_and(is_nvidia)
+    {
+        return Some(NVIDIA_PUBLISHER.to_string());
+    }
+    let mut names: Vec<&String> = config
+        .providers
+        .iter()
+        .filter(|(_, p)| is_nvidia(p))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names.first().map(|n| n.to_string())
+}
+
+/// The model to start on for what was typed at the NVIDIA question:
+/// `provider/publisher/model`. Nothing typed means [`NVIDIA_DEFAULT_MODEL`];
+/// a bare name (`nemotron-3.5-super-vl-120b-a12b`) is NVIDIA's own;
+/// `meta/llama-…` is another publisher's; a full `nvidia/nvidia/…` is kept.
+pub fn nvidia_model_ref(provider: &str, typed: &str) -> String {
+    let t = typed.trim().trim_matches('/');
+    let t = if t.is_empty() {
+        NVIDIA_DEFAULT_MODEL
+    } else {
+        t
+    };
+    let id = match t.strip_prefix(&format!("{provider}/")) {
+        Some(rest) if rest.contains('/') => rest,
+        _ => t,
+    };
+    if id.contains('/') {
+        format!("{provider}/{id}")
+    } else {
+        format!("{provider}/{NVIDIA_PUBLISHER}/{id}")
+    }
+}
+
+/// Send `model` (a `provider/publisher/model` reference) one tiny request,
+/// to be sure it answers before Rocinante starts on it. The error says why
+/// in words a person can act on.
+pub async fn check_nvidia_model(config: &Config, model: &str) -> Result<(), String> {
+    let resolved = provider_factory::resolve(config, model).map_err(|e| e.to_string())?;
+    let id = resolved.model.model.clone();
+    let req = ChatRequest {
+        model: id.clone(),
+        messages: vec![Message::user("Reply with one word: ready")],
+        tools: Vec::new(),
+        params: GenParams {
+            max_tokens: Some(16),
+            effort: Effort::Low,
+            ..Default::default()
+        },
+        format: None,
+    };
+    let attempt = async {
+        let mut stream = resolved.provider.chat(req).await?;
+        // The first sign of an answer is enough.
+        while let Some(delta) = stream.next().await {
+            if matches!(
+                delta?,
+                ChatDelta::Text(_) | ChatDelta::Thinking(_) | ChatDelta::Done(_)
+            ) {
+                break;
+            }
+        }
+        Ok::<(), ProviderError>(())
+    };
+    match tokio::time::timeout(NVIDIA_CHECK_TIMEOUT, attempt).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(explain_nvidia_error(&e, &id)),
+        Err(_) => Err(format!(
+            "`{id}` didn't answer within {}s",
+            NVIDIA_CHECK_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+fn explain_nvidia_error(e: &ProviderError, id: &str) -> String {
+    match e {
+        ProviderError::Api {
+            status: 401 | 403, ..
+        } => "NVIDIA turned down the key in NVIDIA_API_KEY (a new one is free at \
+              build.nvidia.com)"
+            .to_string(),
+        ProviderError::Api { status: 404, .. } => {
+            format!("NVIDIA has no model called `{id}` (build.nvidia.com lists them)")
+        }
+        ProviderError::Api { status: 429, .. } => {
+            "NVIDIA is limiting requests on this key; wait a minute and press Enter again"
+                .to_string()
+        }
+        ProviderError::Api { status, message } => {
+            let message = message.trim();
+            let short: String = message.chars().take(200).collect();
+            format!("NVIDIA answered {status} for `{id}`: {short}")
+        }
+        ProviderError::Http(err) => format!("couldn't reach NVIDIA ({err})"),
+        other => other.to_string(),
     }
 }
 
@@ -395,6 +548,129 @@ mod tests {
             answer_path_with("/no/such/place", &config(), |_| unreachable!()),
             PathAnswer::Retry(m) if m.contains("nothing at")
         ));
+    }
+
+    #[test]
+    fn typed_nvidia_names_become_model_references() {
+        let r = |typed: &str| nvidia_model_ref("nvidia", typed);
+        let default = "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b";
+        assert_eq!(r(""), default);
+        assert_eq!(r("   "), default);
+        assert_eq!(r("nemotron-3.5-super-vl-120b-a12b"), default);
+        assert_eq!(r("nvidia/nemotron-3.5-super-vl-120b-a12b"), default);
+        assert_eq!(r("nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"), default);
+        assert_eq!(
+            r(" nemotron-3.5-lightning-30b-a3b \n"),
+            "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
+        );
+        assert_eq!(
+            r("meta/llama-3.3-70b-instruct"),
+            "nvidia/meta/llama-3.3-70b-instruct"
+        );
+        // A provider the config named differently.
+        assert_eq!(
+            nvidia_model_ref("nim", "nemotron-x"),
+            "nim/nvidia/nemotron-x"
+        );
+        assert_eq!(nvidia_model_ref("nim", "nim/meta/llama"), "nim/meta/llama");
+    }
+
+    #[test]
+    fn the_nvidia_provider_is_found_by_its_address() {
+        let mut cfg = config();
+        cfg.providers.retain(|_, p| {
+            !matches!(p, ProviderConfig::Openai { base_url, .. }
+                if base_url.contains("integrate.api.nvidia.com"))
+        });
+        assert_eq!(nvidia_provider(&cfg), None);
+        let nvidia = || ProviderConfig::Openai {
+            base_url: NVIDIA_BASE_URL.into(),
+            api_key_env: "NVIDIA_API_KEY".into(),
+            concurrency: 4,
+        };
+        cfg.providers.insert("nim".into(), nvidia());
+        assert_eq!(nvidia_provider(&cfg).as_deref(), Some("nim"));
+        cfg.providers.insert("nvidia".into(), nvidia());
+        assert_eq!(nvidia_provider(&cfg).as_deref(), Some("nvidia"));
+        // Some other OpenAI-compatible service is not NVIDIA.
+        let mut other = config();
+        other.providers.clear();
+        other.providers.insert(
+            "nvidia".into(),
+            ProviderConfig::Openai {
+                base_url: "https://openrouter.ai/api/v1".into(),
+                api_key_env: "OPENROUTER_API_KEY".into(),
+                concurrency: 4,
+            },
+        );
+        assert_eq!(nvidia_provider(&other), None);
+    }
+
+    #[tokio::test]
+    async fn without_ollama_an_nvidia_key_asks_for_an_nvidia_model() {
+        let mut cfg = config();
+        cfg.providers.insert(
+            "ollama".into(),
+            ProviderConfig::ollama("http://127.0.0.1:9"),
+        );
+        cfg.providers.insert(
+            "nvidia".into(),
+            ProviderConfig::Openai {
+                base_url: NVIDIA_BASE_URL.into(),
+                api_key_env: "NVIDIA_API_KEY".into(),
+                concurrency: 4,
+            },
+        );
+        let c = choices(&cfg).await;
+        assert_eq!(c.source, Source::OllamaDown);
+        assert_eq!(c.nvidia.as_deref(), Some("nvidia"));
+        let banner = c.nvidia_banner().unwrap();
+        assert!(banner.contains("Ollama isn't running"), "{banner}");
+        assert!(banner.contains("NVIDIA_API_KEY"), "{banner}");
+        assert!(banner.contains(NVIDIA_DEFAULT_MODEL), "{banner}");
+
+        // No NVIDIA provider (the real environment may add one): nothing to
+        // ask.
+        cfg.providers
+            .retain(|_, p| !matches!(p, ProviderConfig::Openai { .. }));
+        let c = choices(&cfg).await;
+        assert_eq!(c.nvidia, None);
+        assert_eq!(c.nvidia_banner(), None);
+    }
+
+    /// Talks to NVIDIA with the real `NVIDIA_API_KEY`:
+    /// `cargo test -p rocinante-core live_nvidia -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs NVIDIA_API_KEY and the network"]
+    async fn live_nvidia_default_answers_and_a_typo_is_explained() {
+        let cfg = config();
+        let provider = nvidia_provider(&cfg).expect("NVIDIA_API_KEY is not set");
+        let good = nvidia_model_ref(&provider, "");
+        let started = std::time::Instant::now();
+        let ok = check_nvidia_model(&cfg, &good).await;
+        println!("{good}: {ok:?} in {:.1}s", started.elapsed().as_secs_f32());
+        assert!(ok.is_ok(), "{ok:?}");
+        let bad = nvidia_model_ref(&provider, "nemotron-no-such-model-xyz");
+        let why = check_nvidia_model(&cfg, &bad).await.unwrap_err();
+        println!("{bad}: {why}");
+        assert!(why.contains("nemotron-no-such-model-xyz"), "{why}");
+    }
+
+    #[test]
+    fn nvidia_errors_say_what_to_do() {
+        let id = "nvidia/nemotron-x";
+        let api = |status: u16| ProviderError::Api {
+            status,
+            message: "{\"detail\":\"nope\"}".into(),
+        };
+        assert!(explain_nvidia_error(&api(401), id).contains("NVIDIA_API_KEY"));
+        assert!(explain_nvidia_error(&api(403), id).contains("NVIDIA_API_KEY"));
+        assert!(
+            explain_nvidia_error(&api(404), id).contains("no model called `nvidia/nemotron-x`")
+        );
+        assert!(explain_nvidia_error(&api(429), id).contains("wait a minute"));
+        let other = explain_nvidia_error(&api(500), id);
+        assert!(other.contains("500") && other.contains("nope"), "{other}");
     }
 
     #[tokio::test]

@@ -439,6 +439,17 @@ fn inject_env_providers_with(config: &mut Config, env: rocinante_providers::bedr
                 concurrency: 4,
             },
         ),
+        // NVIDIA's hosted models (build.nvidia.com: Nemotron and others),
+        // free to try with a key from there; OpenAI chat API.
+        (
+            "nvidia",
+            "NVIDIA_API_KEY",
+            P::Openai {
+                base_url: crate::first_run::NVIDIA_BASE_URL.into(),
+                api_key_env: "NVIDIA_API_KEY".into(),
+                concurrency: 4,
+            },
+        ),
     ];
     for (name, key_env, provider) in candidates {
         if !config.providers.contains_key(name) && env(key_env).is_some() {
@@ -1016,6 +1027,37 @@ model = "qwen3:8b"
         };
         drop_keyless_providers(&mut config, &env);
         assert!(config.providers.contains_key("bedrock"));
+    }
+
+    #[test]
+    fn an_nvidia_key_adds_the_nvidia_provider() {
+        let mut config = load_from(
+            Path::new("/nonexistent/a.toml"),
+            Path::new("/nonexistent/b.toml"),
+        )
+        .unwrap();
+        config.providers.remove("nvidia");
+        inject_env_providers_with(&mut config, &|_| None);
+        assert!(!config.providers.contains_key("nvidia"));
+        let env = |v: &str| (v == "NVIDIA_API_KEY").then(|| "nvapi-k".to_string());
+        inject_env_providers_with(&mut config, &env);
+        match config.providers.get("nvidia") {
+            Some(ProviderConfig::Openai {
+                base_url,
+                api_key_env,
+                ..
+            }) => {
+                assert_eq!(base_url, "https://integrate.api.nvidia.com/v1");
+                assert_eq!(api_key_env, "NVIDIA_API_KEY");
+            }
+            other => panic!("expected the nvidia provider, got {other:?}"),
+        }
+        // `provider/model` reaches NVIDIA's own `publisher/model` IDs.
+        let m = config
+            .resolve_model("nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b")
+            .unwrap();
+        assert_eq!(m.provider, "nvidia");
+        assert_eq!(m.model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
     }
 
     #[test]

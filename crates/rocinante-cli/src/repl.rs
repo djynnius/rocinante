@@ -483,9 +483,64 @@ pub async fn run(
     Ok(())
 }
 
+/// Read one answer from stdin after `prompt`; None at end of input.
+async fn read_answer(prompt: &'static str) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        print!("\x1b[1m{prompt}\x1b[0m");
+        std::io::stdout().flush().ok();
+        let mut buf = String::new();
+        match std::io::stdin().read_line(&mut buf) {
+            Ok(0) => None,
+            Ok(_) => Some(buf),
+            Err(_) => None,
+        }
+    })
+    .await
+    .unwrap_or(None)
+}
+
+/// The NVIDIA question for `--no-tui` (Ollama unusable, `NVIDIA_API_KEY`
+/// set): an empty answer takes the default model, `local` moves on to the
+/// models on this machine (None), and a model that doesn't answer is asked
+/// for again.
+async fn pick_nvidia_model(
+    choices: &rocinante_core::first_run::Choices,
+    provider: &str,
+    config: &Config,
+) -> anyhow::Result<Option<String>> {
+    use rocinante_core::first_run;
+    if let Some(banner) = choices.nvidia_banner() {
+        println!("\x1b[33m{banner}\x1b[0m");
+    }
+    println!(
+        "  A bare name is NVIDIA's own (nemotron-3.5-super-vl-120b-a12b); other publishers' \
+         models take their prefix (meta/llama-3.3-70b-instruct). build.nvidia.com lists them."
+    );
+    println!("  Type `local` to use a model on this machine instead.");
+    loop {
+        let Some(line) = read_answer("nvidia model> ").await else {
+            anyhow::bail!(first_run::NO_MODEL);
+        };
+        let typed = line.trim();
+        if typed.eq_ignore_ascii_case("local") {
+            return Ok(None);
+        }
+        let model = first_run::nvidia_model_ref(provider, typed);
+        let shown = model.split_once('/').map_or(model.as_str(), |(_, id)| id);
+        println!("\x1b[90mconnecting to {shown} on NVIDIA…\x1b[0m");
+        match first_run::check_nvidia_model(config, &model).await {
+            Ok(()) => return Ok(Some(model)),
+            Err(why) => eprintln!(
+                "\x1b[31mCouldn't connect: {why}. Type the NVIDIA model you want to connect to.\x1b[0m"
+            ),
+        }
+    }
+}
+
 /// The first-launch picker for `--no-tui`: a numbered list of Ollama's
-/// models — or, when Ollama is down or empty, the GGUF files in the model
-/// folder (asking for a folder or a model file when there is none). An empty
+/// models — or, when Ollama is down or empty, one of NVIDIA's hosted models
+/// if `NVIDIA_API_KEY` is set, else the GGUF files in the model folder
+/// (asking for a folder or a model file when there is none). An empty
 /// answer warns once, then quits.
 pub async fn pick_model(
     choices: rocinante_core::first_run::Choices,
@@ -493,12 +548,18 @@ pub async fn pick_model(
 ) -> anyhow::Result<String> {
     use rocinante_core::first_run::{self, PathAnswer};
 
+    println!("\x1b[1mSelect a model\x1b[0m (remembered for next time):");
+    if let Some(provider) = choices.nvidia.clone()
+        && let Some(model) = pick_nvidia_model(&choices, &provider, config).await?
+    {
+        return Ok(model);
+    }
+
     let print_list = |models: &[rocinante_core::provider_factory::ModelEntry]| {
         for (i, m) in models.iter().enumerate() {
             println!("  {:>2}. {}", i + 1, m.label);
         }
     };
-    println!("\x1b[1mSelect a model\x1b[0m (remembered for next time):");
     if let Some(banner) = choices.banner() {
         println!("\x1b[33m{banner}\x1b[0m");
     }
@@ -520,20 +581,7 @@ pub async fn pick_model(
 
     let mut warned = false;
     loop {
-        let line = tokio::task::spawn_blocking(move || {
-            print!("\x1b[1mmodel> \x1b[0m");
-            std::io::stdout().flush().ok();
-            let mut buf = String::new();
-            match std::io::stdin().read_line(&mut buf) {
-                Ok(0) => None,
-                Ok(_) => Some(buf),
-                Err(_) => None,
-            }
-        })
-        .await
-        .unwrap_or(None);
-
-        let Some(line) = line else {
+        let Some(line) = read_answer("model> ").await else {
             anyhow::bail!(first_run::NO_MODEL);
         };
         let trimmed = line.trim();

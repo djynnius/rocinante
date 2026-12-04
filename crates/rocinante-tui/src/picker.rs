@@ -1,9 +1,11 @@
 //! First-run model picker: a minimal, self-contained ratatui screen shown
 //! before the main session when no model was passed, remembered, or set in
 //! config. Keyboard-only. Lists Ollama's models; when Ollama is down (or
-//! empty) it offers the GGUF files on this machine instead, asking for their
-//! folder when it doesn't know it. Returns the chosen model name, or an
-//! error once the user leaves with nothing chosen (Esc twice / Ctrl+C).
+//! empty) and `NVIDIA_API_KEY` is set, it first asks for one of NVIDIA's
+//! hosted models and checks that it answers; otherwise (or on Tab) it offers
+//! the GGUF files on this machine, asking for their folder when it doesn't
+//! know it. Returns the chosen model name, or an error once the user leaves
+//! with nothing chosen (Esc twice / Ctrl+C).
 
 use std::io::Stdout;
 
@@ -55,6 +57,8 @@ impl Item {
 #[derive(Debug)]
 enum Outcome {
     Pick(String),
+    /// An NVIDIA model to try before starting on it.
+    Check(String),
     Abort,
 }
 
@@ -80,6 +84,11 @@ struct PickerState {
     asking_path: bool,
     /// Whether a bare name can work (Ollama is there to serve it).
     takes_names: bool,
+    /// Asking for an NVIDIA model: the provider's name. Tab drops to the
+    /// model files.
+    nvidia: Option<String>,
+    /// The line above the NVIDIA question.
+    nvidia_banner: Option<String>,
     notice: Option<Notice>,
     config: Config,
 }
@@ -90,6 +99,8 @@ impl PickerState {
         let banner = choices.banner();
         let asking_path = choices.ask_path();
         let takes_names = choices.takes_ollama_names();
+        let nvidia_banner = choices.nvidia_banner();
+        let nvidia = choices.nvidia.clone();
         let mut items: Vec<Item> = choices.models.into_iter().map(Item::Model).collect();
         items.extend(choices.providers.into_iter().map(Item::Provider));
         let mut s = Self {
@@ -100,6 +111,8 @@ impl PickerState {
             banner,
             asking_path,
             takes_names,
+            nvidia,
+            nvidia_banner,
             notice: None,
             config,
         };
@@ -131,6 +144,61 @@ impl PickerState {
         let len = self.visible.len() as isize;
         let next = (self.selected as isize + delta).rem_euclid(len);
         self.selected = next as usize;
+    }
+
+    /// Whether there is anything to fall back on from the NVIDIA question.
+    fn has_local_fallback(&self) -> bool {
+        first_run::EMBEDDED_LLAMA || !self.items.is_empty() || self.takes_names
+    }
+
+    /// Leave the NVIDIA question for the models on this machine.
+    fn drop_to_local(&mut self) {
+        self.nvidia = None;
+        self.input.clear();
+        self.notice = None;
+        self.selected = 0;
+        self.recompute();
+    }
+
+    /// The NVIDIA model didn't answer: say why and ask again, keeping what
+    /// was typed so it can be corrected.
+    fn nvidia_failed(&mut self, why: &str) {
+        self.notice = Some(Notice::Problem(format!(
+            "Couldn't connect: {why}. Type the NVIDIA model you want to connect to."
+        )));
+    }
+
+    /// Keys while the NVIDIA question is asked.
+    fn on_nvidia_key(
+        &mut self,
+        provider: String,
+        code: KeyCode,
+        mods: KeyModifiers,
+    ) -> Option<Outcome> {
+        match code {
+            KeyCode::Enter => {
+                self.notice = None;
+                Some(Outcome::Check(first_run::nvidia_model_ref(
+                    &provider,
+                    &self.input,
+                )))
+            }
+            KeyCode::Tab => {
+                if self.has_local_fallback() {
+                    self.drop_to_local();
+                }
+                None
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+                None
+            }
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.input.push(c);
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Nothing chosen: warn the first time, quit the second.
@@ -229,6 +297,9 @@ impl PickerState {
         if self.notice == Some(Notice::Leaving) && code != KeyCode::Enter {
             self.notice = None;
         }
+        if let Some(provider) = self.nvidia.clone() {
+            return self.on_nvidia_key(provider, code, mods);
+        }
         match code {
             KeyCode::Up => {
                 self.move_sel(-1);
@@ -292,6 +363,11 @@ async fn run_loop(
                 if let Some(outcome) = state.on_key(k.code, k.modifiers) {
                     match outcome {
                         Outcome::Pick(m) => return Ok(m),
+                        Outcome::Check(m) => {
+                            if check_nvidia(terminal, &mut state, &mut term_events, &m).await? {
+                                return Ok(m);
+                            }
+                        }
                         Outcome::Abort => anyhow::bail!(first_run::NO_MODEL),
                     }
                 }
@@ -303,12 +379,74 @@ async fn run_loop(
     }
 }
 
+/// Try an NVIDIA model, showing that it is being tried. True when it
+/// answered; otherwise the notice says why (or that Esc stopped it) and the
+/// question is asked again.
+async fn check_nvidia(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &mut PickerState,
+    term_events: &mut EventStream,
+    model: &str,
+) -> anyhow::Result<bool> {
+    let shown = model.split_once('/').map_or(model, |(_, id)| id);
+    state.notice = Some(Notice::Info(format!(
+        "Connecting to {shown} on NVIDIA… (Esc stops)"
+    )));
+    terminal.draw(|f| draw(f, state))?;
+    let config = state.config.clone();
+    let check = first_run::check_nvidia_model(&config, model);
+    tokio::pin!(check);
+    let result = loop {
+        tokio::select! {
+            r = &mut check => break Some(r),
+            ev = term_events.next() => match ev {
+                Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => {
+                    let ctrl_c = matches!(k.code, KeyCode::Char('c'))
+                        && k.modifiers.contains(KeyModifiers::CONTROL);
+                    if ctrl_c {
+                        anyhow::bail!(first_run::NO_MODEL);
+                    }
+                    if k.code == KeyCode::Esc {
+                        break None;
+                    }
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e.into()),
+                None => anyhow::bail!(first_run::NO_MODEL),
+            }
+        }
+    };
+    match result {
+        Some(Ok(())) => Ok(true),
+        Some(Err(why)) => {
+            state.nvidia_failed(&why);
+            Ok(false)
+        }
+        None => {
+            state.notice = Some(Notice::Info(
+                "Stopped. Type the NVIDIA model you want to connect to.".into(),
+            ));
+            Ok(false)
+        }
+    }
+}
+
 const CYAN: Color = Color::Rgb(0x00, 0xB4, 0xD8);
 const PINK: Color = Color::Rgb(0xF4, 0x33, 0xAB);
 const AMBER: Color = Color::Rgb(0xF5, 0xA6, 0x23);
 
 fn draw(frame: &mut ratatui::Frame, state: &PickerState) {
-    let banner_rows = if state.banner.is_some() { 2 } else { 0 };
+    let asking_nvidia = state.nvidia.is_some();
+    let banner = if asking_nvidia {
+        state.nvidia_banner.as_ref()
+    } else {
+        state.banner.as_ref()
+    };
+    let banner_rows = match banner {
+        Some(_) if asking_nvidia => 3,
+        Some(_) => 2,
+        None => 0,
+    };
     let [
         title_area,
         banner_area,
@@ -338,7 +476,7 @@ fn draw(frame: &mut ratatui::Frame, state: &PickerState) {
     ]));
     frame.render_widget(title, title_area);
 
-    if let Some(banner) = &state.banner {
+    if let Some(banner) = banner {
         frame.render_widget(
             Paragraph::new(banner.as_str())
                 .style(Style::default().fg(AMBER))
@@ -347,7 +485,27 @@ fn draw(frame: &mut ratatui::Frame, state: &PickerState) {
         );
     }
 
-    if state.items.is_empty() {
+    if asking_nvidia {
+        let mut lines = vec![
+            Line::from("Type the NVIDIA model to use, e.g. nemotron-3.5-super-vl-120b-a12b"),
+            Line::from(
+                "A bare name is NVIDIA's own; other publishers' models take their prefix, \
+                 e.g. meta/llama-3.3-70b-instruct.",
+            ),
+            Line::from("build.nvidia.com lists the models your key can use."),
+        ];
+        if state.has_local_fallback() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(
+                "Or press Tab to use a model on this machine instead.",
+            ));
+        }
+        let hint = Paragraph::new(lines)
+            .style(Style::default().fg(Color::Gray))
+            .wrap(Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL));
+        frame.render_widget(hint, list_area);
+    } else if state.items.is_empty() {
         let hint = Paragraph::new(vec![
             Line::from("Type a folder of GGUF models, e.g. ~/models"),
             Line::from("or one model file, e.g. ~/models/qwen3-8b-q4_k_m.gguf"),
@@ -390,24 +548,35 @@ fn draw(frame: &mut ratatui::Frame, state: &PickerState) {
         frame.render_stateful_widget(list, list_area, &mut list_state);
     }
 
-    let entry_title = if state.asking_path {
+    let entry_title = if asking_nvidia {
+        " NVIDIA model "
+    } else if state.asking_path {
         " folder or .gguf file "
     } else {
         " filter · or type a model name, a folder, or a .gguf file "
     };
-    let entry = Paragraph::new(Line::from(vec![
+    let mut entry_line = vec![
         Span::raw("> "),
         Span::raw(&state.input),
         Span::styled("▏", Style::default().fg(CYAN)),
-    ]))
-    .block(Block::default().borders(Borders::ALL).title(entry_title));
+    ];
+    if asking_nvidia && state.input.is_empty() {
+        entry_line.push(Span::styled(
+            first_run::NVIDIA_DEFAULT_MODEL,
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    let entry = Paragraph::new(Line::from(entry_line))
+        .block(Block::default().borders(Borders::ALL).title(entry_title));
     frame.render_widget(entry, entry_area);
 
     if let Some(notice) = &state.notice {
         let (text, color) = match notice {
             Notice::Info(t) => (t.as_str(), Color::DarkGray),
             Notice::Problem(t) => (t.as_str(), Color::Red),
-            Notice::Leaving if state.asking_path => (first_run::QUIT_WARNING_PATH, AMBER),
+            Notice::Leaving if state.asking_path && !asking_nvidia => {
+                (first_run::QUIT_WARNING_PATH, AMBER)
+            }
             Notice::Leaving => (first_run::QUIT_WARNING, AMBER),
         };
         frame.render_widget(
@@ -418,7 +587,11 @@ fn draw(frame: &mut ratatui::Frame, state: &PickerState) {
         );
     }
 
-    let help = if state.asking_path {
+    let help = if asking_nvidia && state.has_local_fallback() {
+        "Enter connect · Tab models on this machine · Esc quit"
+    } else if asking_nvidia {
+        "Enter connect · Esc quit"
+    } else if state.asking_path {
         "Enter use · Esc quit"
     } else {
         "↑/↓ move · 1-9 jump · type to filter · Enter select · Esc quit"
@@ -456,6 +629,7 @@ mod tests {
             providers: vec!["anthropic".into()],
             local_dir: None,
             ollama_url: Some("http://localhost:11434".into()),
+            nvidia: None,
         }
     }
 
@@ -667,6 +841,91 @@ mod tests {
         type_str(&mut s, "minimax-m3:cloud");
         let out = press(&mut s, KeyCode::Enter).unwrap();
         assert!(matches!(out, Outcome::Pick(m) if m == "minimax-m3:cloud"));
+    }
+
+    /// Ollama down, `NVIDIA_API_KEY` set.
+    fn with_nvidia() -> PickerOptions {
+        PickerOptions {
+            choices: Choices {
+                providers: vec!["nvidia".into()],
+                nvidia: Some("nvidia".into()),
+                ..choices(Source::OllamaDown, vec![])
+            },
+            config: config(),
+        }
+    }
+
+    #[test]
+    fn without_ollama_an_nvidia_key_asks_for_an_nvidia_model() {
+        let s = PickerState::new(with_nvidia());
+        assert_eq!(s.nvidia.as_deref(), Some("nvidia"));
+        let banner = s.nvidia_banner.as_deref().unwrap();
+        assert!(banner.contains("NVIDIA_API_KEY"), "{banner}");
+    }
+
+    #[test]
+    fn enter_alone_tries_the_default_nvidia_model() {
+        let mut s = PickerState::new(with_nvidia());
+        let out = press(&mut s, KeyCode::Enter).unwrap();
+        assert!(
+            matches!(&out, Outcome::Check(m) if m == "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_typed_nemotron_name_is_tried_without_its_publisher() {
+        let mut s = PickerState::new(with_nvidia());
+        // Digits are typed, not list jumps, at the NVIDIA question.
+        type_str(&mut s, "nemotron-3.5-lightning-30b-a3b");
+        assert_eq!(s.input, "nemotron-3.5-lightning-30b-a3b");
+        let out = press(&mut s, KeyCode::Enter).unwrap();
+        assert!(
+            matches!(&out, Outcome::Check(m) if m == "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_nvidia_model_asks_again_keeping_the_text() {
+        let mut s = PickerState::new(with_nvidia());
+        type_str(&mut s, "nemotron-typo");
+        press(&mut s, KeyCode::Enter);
+        s.nvidia_failed("NVIDIA has no model called `nvidia/nemotron-typo`");
+        assert_eq!(s.input, "nemotron-typo");
+        assert!(s.nvidia.is_some());
+        assert!(matches!(&s.notice, Some(Notice::Problem(m))
+            if m.contains("no model called") && m.contains("Type the NVIDIA model you want to connect to")));
+        // Fix it and try again.
+        for _ in 0.."typo".len() {
+            press(&mut s, KeyCode::Backspace);
+        }
+        type_str(&mut s, "3-ultra-550b-a55b");
+        let out = press(&mut s, KeyCode::Enter).unwrap();
+        assert!(
+            matches!(&out, Outcome::Check(m) if m == "nvidia/nvidia/nemotron-3-ultra-550b-a55b")
+        );
+    }
+
+    #[test]
+    fn tab_drops_to_the_models_on_this_machine() {
+        let mut s = PickerState::new(with_nvidia());
+        type_str(&mut s, "half-typed");
+        press(&mut s, KeyCode::Tab);
+        assert!(s.nvidia.is_none());
+        assert!(s.input.is_empty());
+        if first_run::EMBEDDED_LLAMA {
+            // Back to asking for a folder or a model file.
+            assert!(s.asking_path);
+        }
+    }
+
+    #[test]
+    fn esc_at_the_nvidia_question_warns_then_quits() {
+        let mut s = PickerState::new(with_nvidia());
+        assert!(press(&mut s, KeyCode::Esc).is_none());
+        assert_eq!(s.notice, Some(Notice::Leaving));
+        assert!(matches!(press(&mut s, KeyCode::Esc), Some(Outcome::Abort)));
     }
 
     // Saves the folder to the real ~/.rocinante/config.toml, so it is not

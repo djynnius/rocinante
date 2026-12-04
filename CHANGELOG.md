@@ -4,6 +4,24 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+NVIDIA's hosted models as a way in without Ollama.
+
+### Added
+- **Start on NVIDIA when Ollama isn't there.** With `NVIDIA_API_KEY` set
+  (free from build.nvidia.com), Rocinante switches on an `nvidia` provider
+  by itself, like it does for the other cloud keys. On a first launch where
+  Ollama isn't running or has no models, it asks which NVIDIA model to use:
+  Enter alone takes `nvidia/nemotron-3.5-super-vl-120b-a12b`, and a bare
+  name such as `nemotron-3.5-lightning-30b-a3b` is taken as NVIDIA's own
+  (other publishers' models keep their prefix, `meta/llama-3.3-70b-instruct`).
+  Rocinante checks that the model answers before starting on it, and
+  remembers it for next time. If it doesn't answer, Rocinante says why (no
+  such model, a key NVIDIA turned down, too many requests, no network) and
+  asks for the NVIDIA model to connect to again. Tab (or `local` with
+  `--no-tui`) goes to the models on this machine instead.
+
 ## [1.7.1] — 2026-12-03
 
 Quitting after using a local model no longer crashes on macOS.
