@@ -821,7 +821,18 @@ mod tests {
         let mut s = PickerState::new(no_ollama());
         type_str(&mut s, "/no/such/folder");
         assert!(press(&mut s, KeyCode::Enter).is_none());
-        assert!(matches!(&s.notice, Some(Notice::Problem(m)) if m.contains("nothing at")));
+        // Without the embedded llama.cpp (this crate tested on its own) any
+        // path gets "this build can't run model files" instead.
+        let why = if first_run::EMBEDDED_LLAMA {
+            "nothing at"
+        } else {
+            "can't run model files"
+        };
+        assert!(
+            matches!(&s.notice, Some(Notice::Problem(m)) if m.contains(why)),
+            "{:?}",
+            s.notice
+        );
         assert!(s.asking_path);
     }
 
