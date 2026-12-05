@@ -157,15 +157,16 @@ turn finishes, Rocinante asks `run next queued question? [y/n]` for each queued
 item in order: `y` runs it, `n` skips to the next, Esc pauses the prompts while
 keeping the queue. (To stop the current turn instead, press Esc while it runs.)
 
-The transcript renders markdown: headers, lists, blockquotes, fenced code
-(highlighted in Monokai from the fence's language tag — ```` ```rust ````,
-```` ```py ````, ```` ```toml ```` and the rest of bat's languages — with
-numbered lines and indent guides; long lines wrap under the numbers, which drop away in a
-very narrow pane; a multi-line shell command's script is drawn the same
-way, in its own language — `Rscript -e "…"` as R, a `cat > page.html
-<<'EOF'` heredoc as HTML), inline **bold**/*italic*/`code`/links, and GitHub-style tables (`|…|` rows
-with a `|---|` separator are drawn as aligned columns with a header rule,
-sized to fit the pane). Extended-thinking output streams dim while the
+The transcript renders markdown: headers, lists, blockquotes, inline
+**bold**/*italic*/`code`/links, GitHub-style tables (`|…|` rows with a
+`|---|` separator are drawn as aligned columns with a header rule, sized to
+fit the pane), and fenced code. Code is highlighted in Monokai by the
+fence's language tag (`rust`, `py`, `toml` and the rest of bat's
+languages), with numbered lines and indent guides; long lines wrap under
+the numbers, which drop away in a very narrow pane. A multi-line shell
+command's script is drawn the same way, in its own language: an
+`Rscript -e "…"` script as R, a `cat > page.html <<'EOF'` heredoc as
+HTML. Extended-thinking output streams dim while the
 model reasons and then disappears once the answer begins — it's never kept
 in the scrollback or the session.
 
