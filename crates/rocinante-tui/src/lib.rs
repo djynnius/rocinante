@@ -6,6 +6,7 @@ mod app;
 mod driver;
 mod highlight;
 mod picker;
+mod shell_code;
 mod view;
 
 use std::io::{self, Stdout};

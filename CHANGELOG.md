@@ -4,6 +4,19 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.9.1] — 2026-12-04
+
+Scripts inside shell commands get the same treatment as code in replies.
+
+### Fixed
+- **Scripts in shell commands are highlighted too.** A multi-line `bash`
+  call showed its script as one cyan block; now everything after the
+  command's first line is drawn as a code block (Monokai, line numbers,
+  indent guides) in its own language: `Rscript -e "…"` as R, `python3 -c`
+  as Python, `node -e` as JavaScript, a heredoc by the file it writes
+  (`cat > page.html <<'EOF'` as HTML) or the interpreter reading it
+  (`python3 - <<'PY'`), and anything else as shell.
+
 ## [1.9.0] — 2026-12-04
 
 Code in replies reads like it does in an editor.

@@ -99,7 +99,13 @@ fn code_block(lang: &str, lines: &[&str], closed: bool, width: usize) -> Vec<Lin
     if closed && !lines.is_empty() {
         code.push('\n');
     }
-    let highlighted = highlight::highlight(lang, &code);
+    code_lines(&highlight::highlight(lang, &code), width)
+}
+
+/// Highlighted lines drawn as a code block `width` wide: Monokai's
+/// background, a numbered gutter, indent guides, long lines wrapped under
+/// the gutter.
+pub fn code_lines(highlighted: &[highlight::Runs], width: usize) -> Vec<Line<'static>> {
     let digits = highlighted.len().max(1).to_string().len();
     // "  12 │ ": numbers only when the code keeps a sensible width.
     let gutter = digits + 4;
@@ -108,7 +114,7 @@ fn code_block(lang: &str, lines: &[&str], closed: bool, width: usize) -> Vec<Lin
     let bg = Style::new().bg(highlight::BACKGROUND);
     let number = bg.fg(highlight::GUTTER);
     let guide = bg.fg(highlight::guide());
-    let levels = indent_levels(&highlighted);
+    let levels = indent_levels(highlighted);
     let mut out = Vec::new();
     for (n, runs) in highlighted.iter().enumerate() {
         let runs = with_guides(runs, levels.depth[n], levels.unit, guide);

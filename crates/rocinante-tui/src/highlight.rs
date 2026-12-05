@@ -232,7 +232,10 @@ mod tests {
 
     #[test]
     fn aliases_and_unknown_tags() {
-        for lang in ["rs", "py", "ts", "toml", "sh", "json", "yaml", "go"] {
+        for lang in [
+            "rs", "py", "ts", "toml", "sh", "json", "yaml", "go", "r", "html", "sql", "md", "rb",
+            "pl", "php", "lua", "js", "bash",
+        ] {
             assert_ne!(syntax(lang).name, "Plain Text", "{lang}");
         }
         assert_eq!(syntax("").name, "Plain Text");

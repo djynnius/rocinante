@@ -3,3 +3,4 @@ target/
 .rocinante/
 dist-pkg/
 .DS_Store
+artifacts/

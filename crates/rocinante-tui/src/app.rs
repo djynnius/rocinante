@@ -3029,7 +3029,22 @@ pub fn transcript_lines(cells: &[Cell], width: usize) -> Vec<Line<'static>> {
             }
             Cell::Tool(t) => {
                 let head = Style::new().fg(Color::Cyan);
-                out.extend(wrapped_lines("⏺ ", head, &t.summary, head, width));
+                match t.summary.split_once('\n') {
+                    // A multi-line shell command: its script as code.
+                    Some((first, rest)) if first.starts_with("bash: ") => {
+                        out.extend(wrapped_lines("⏺ ", head, first, head, width));
+                        let runs: Vec<_> = crate::shell_code::segments(first, rest)
+                            .iter()
+                            .flat_map(|(lang, code)| crate::highlight::highlight(lang, code))
+                            .collect();
+                        for line in markdown::code_lines(&runs, width.saturating_sub(2)) {
+                            let mut spans = vec![Span::raw("  ")];
+                            spans.extend(line.spans);
+                            out.push(Line::from(spans));
+                        }
+                    }
+                    _ => out.extend(wrapped_lines("⏺ ", head, &t.summary, head, width)),
+                }
                 match &t.result {
                     Some((preview, is_error)) => {
                         let (prefix, s) = if *is_error {
@@ -4296,6 +4311,55 @@ mod tests {
         assert_eq!(spans[0].style.fg, Some(CYAN));
         assert_eq!(spans[1].content.as_ref(), "hello");
         assert!(spans[1].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_multi_line_shell_command_shows_its_script_as_code() {
+        let cell = Cell::Tool(ToolCell {
+            call_id: "1".into(),
+            summary: "bash: Rscript -e \"\nlibrary(dplyr)\nmodel <- glm(y ~ x)\n\"".into(),
+            progress: vec![],
+            result: Some(("done".into(), false)),
+        });
+        let lines = transcript_lines(&[cell], 60);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text[0], "⏺ bash: Rscript -e \"");
+        assert!(
+            text[1].starts_with("   1 │ library(dplyr)"),
+            "{:?}",
+            text[1]
+        );
+        assert!(text[2].starts_with("   2 │ model <- glm(y ~ x)"));
+        assert!(text[3].starts_with("   3 │ \""));
+        assert!(text[4].contains("✓ done"));
+        // Painted as code, in more than one colour.
+        assert!(
+            lines[1]
+                .spans
+                .iter()
+                .skip(1)
+                .all(|s| s.style.bg == Some(crate::highlight::BACKGROUND))
+        );
+        let colours: std::collections::HashSet<_> = lines[2]
+            .spans
+            .iter()
+            .skip(2)
+            .filter_map(|s| s.style.fg)
+            .collect();
+        assert!(colours.len() > 1, "{colours:?}");
+        // A one-line command stays one cyan line.
+        let cell = Cell::Tool(ToolCell {
+            call_id: "2".into(),
+            summary: "bash: cargo test".into(),
+            progress: vec![],
+            result: None,
+        });
+        let lines = transcript_lines(&[cell], 60);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(line_fg(&lines[0]), Some(Color::Cyan));
     }
 
     #[test]
