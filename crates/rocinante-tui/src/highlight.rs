@@ -192,9 +192,9 @@ fn runs(
         if style.font_style.contains(FontStyle::BOLD) {
             s = s.add_modifier(Modifier::BOLD);
         }
-        if style.font_style.contains(FontStyle::ITALIC) {
-            s = s.add_modifier(Modifier::ITALIC);
-        }
+        // No italic: Monokai sets it on parameters, string prefixes and
+        // flags, and terminals without italics (tmux on `screen-256color`)
+        // draw it as reverse video, a block of colour behind the word.
         if style.font_style.contains(FontStyle::UNDERLINE) {
             s = s.add_modifier(Modifier::UNDERLINED);
         }
@@ -262,6 +262,28 @@ mod tests {
             assert_eq!(part[..full_lines], whole[..full_lines], "at {end}");
         }
         assert_eq!(highlight("python", code), whole);
+    }
+
+    #[test]
+    fn nothing_is_italic() {
+        // Parameters, an r-string prefix and shell flags: italic in Monokai.
+        for (lang, code) in [
+            (
+                "py",
+                "def page(fname, title):\n    return re.findall(r'<t>', s)\n",
+            ),
+            ("bash", "curl -s -o /dev/null -w '%{http_code}' x\n"),
+            // Property names and custom properties.
+            ("css", ".menu{display:block;background:var(--paper-2)}\n"),
+            ("html", "<a class=\"btn\" href=\"x\">GitHub</a>\n"),
+        ] {
+            for (text, style) in highlight(lang, code).iter().flatten() {
+                assert!(
+                    !style.add_modifier.contains(Modifier::ITALIC),
+                    "{text:?} in {lang}"
+                );
+            }
+        }
     }
 
     #[test]

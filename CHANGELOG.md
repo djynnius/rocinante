@@ -4,6 +4,18 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.9.2] — 2026-12-05
+
+Highlighted code reads as coloured text in every terminal.
+
+### Fixed
+- **No blocks of colour behind words in code.** Monokai sets italic on
+  function parameters, string prefixes (`r'…'`, `f'…'`), shell flags and
+  CSS property names, and a terminal without italics (tmux on
+  `screen-256color`, a common default) draws italic as reverse video, so
+  those words showed as coloured tags instead of coloured text. Code is
+  no longer italic anywhere; the colours are unchanged.
+
 ## [1.9.1] — 2026-12-04
 
 Scripts inside shell commands get the same treatment as code in replies.
