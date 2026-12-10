@@ -16,6 +16,7 @@ pub mod lessons;
 pub mod local_models;
 pub mod lsp;
 pub mod mcp;
+pub mod outside;
 pub mod permissions;
 pub mod prompt;
 pub mod provider_factory;

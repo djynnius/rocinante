@@ -214,6 +214,8 @@ pub(crate) fn build_subagent(
             profile.description
         )
     });
+    system_prompt.push_str("\n\n");
+    system_prompt.push_str(crate::outside::DATA_RULE);
     system_prompt.push_str(&crew_context(config, name));
     // Profiles listing `skill` get the skill tool plus a names-only index,
     // discovered fresh — the described index would cost ~1.5k tokens per

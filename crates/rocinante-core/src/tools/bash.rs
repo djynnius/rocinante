@@ -55,6 +55,10 @@ impl Tool for BashTool {
         )
     }
 
+    fn outside_source(&self, args: &serde_json::Value) -> Option<String> {
+        crate::outside::bash_source(args.get("command")?.as_str()?)
+    }
+
     async fn run(&self, args: serde_json::Value, ctx: &ToolCtx) -> ToolOutput {
         let args: Args = match serde_json::from_value(args) {
             Ok(a) => a,

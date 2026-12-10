@@ -349,6 +349,12 @@ spawn processes, redirect providers, or auto-approve tool calls at startup.
 Run `/trust` to opt a project in (see the [guide](docs/GUIDE.md)); your
 user-wide config is always trusted.
 
+Web pages, API responses and MCP results are treated as **data, never
+instructions**: they reach the model fenced and labelled, with HTML comments
+and invisible characters removed, and once a session has read any, auto mode
+asks before running commands until `/clear`. A prompt injection can steer
+what the model wants to do, not what happens without you seeing it.
+
 ```toml
 [defaults]
 # model = "qwen3:8b"    # start here when no model is remembered (optional)

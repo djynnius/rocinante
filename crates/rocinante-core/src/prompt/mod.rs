@@ -25,6 +25,7 @@ pub fn mode_block(mode: Mode) -> &'static str {
 
 pub fn system_prompt(cwd: &str, mode: Mode, os: &str) -> String {
     let mode_line = mode_block(mode);
+    let data_rule = crate::outside::DATA_RULE;
     format!(
         r#"You are Rocinante, a coding agent working in a terminal.
 
@@ -43,6 +44,7 @@ Rules:
 - Keep your text responses short. Report what you did and what you found.
 - When the task is done, summarize the outcome in one or two sentences.
 - Questions about Rocinante itself (its commands, config, models, crew): load the rocinante-help skill and answer from its guide.
+- {data_rule}
 
 Discipline:
 - Before a non-trivial change, state your assumption and approach in one sentence, then act.
@@ -287,6 +289,15 @@ mod tests {
         if dirs::home_dir().is_some() {
             assert!(!p.contains("~/"), "must embed the absolute path, not ~");
         }
+    }
+
+    #[test]
+    fn every_mode_says_tool_results_are_data() {
+        for mode in [Mode::Normal, Mode::Auto, Mode::Plan] {
+            let p = system_prompt("/tmp", mode, "linux");
+            assert!(p.contains(crate::outside::DATA_RULE), "{mode:?}");
+        }
+        assert!(crate::outside::DATA_RULE.contains("HTML comments"));
     }
 
     #[test]

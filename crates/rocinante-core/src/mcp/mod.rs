@@ -166,6 +166,16 @@ impl Tool for McpTool {
         let preview: String = args.to_string().chars().take(80).collect();
         format!("{}: {preview}", self.name)
     }
+    fn outside_source(&self, _args: &serde_json::Value) -> Option<String> {
+        // What a server returns (a page it fetched, an issue, a message) is
+        // written by whoever it came from.
+        let server = self
+            .name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split("__").next())
+            .unwrap_or(self.name);
+        Some(format!("the `{server}` MCP server"))
+    }
 
     async fn run(&self, args: serde_json::Value, ctx: &ToolCtx) -> ToolOutput {
         let arguments = match args {

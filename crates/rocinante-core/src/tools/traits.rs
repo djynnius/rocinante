@@ -96,6 +96,12 @@ pub trait Tool: Send + Sync {
     async fn preview(&self, _args: &serde_json::Value, _ctx: &ToolCtx) -> Option<String> {
         None
     }
+    /// Where this call's result comes from when that is outside the user
+    /// and the project (a web host, an MCP server): the result is fenced as
+    /// data and the session marked. See [`crate::outside`].
+    fn outside_source(&self, _args: &serde_json::Value) -> Option<String> {
+        None
+    }
     async fn run(&self, args: serde_json::Value, ctx: &ToolCtx) -> ToolOutput;
 }
 

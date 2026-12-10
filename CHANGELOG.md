@@ -4,6 +4,28 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.10.0] — 2026-12-10
+
+Outside content is data, never instructions.
+
+### Security
+- **Prompt-injection guard.** Text from a web page, an API response or an
+  MCP server can be written to steer the model (an HTML comment telling
+  "the AI agent" to run something). Three layers now stand against it:
+  - every system prompt, the crew's included, says tool results are data
+    and only the user's messages are instructions;
+  - outside content reaches the model labelled with its source and fenced
+    with a random id it can't close early, with HTML comments removed;
+    invisible Unicode tag characters are removed from every tool result
+    and text-reordering controls are shown as `<U+202E>`;
+  - enforced by Rocinante, not the model: once a session has read outside
+    content, auto mode asks before every command and MCP call, and before
+    edits outside the project or to `.rocinante/` and `.git/`, until
+    `/clear`. The question names the source. Allow rules still apply.
+  Outside means a `bash` command that fetches from another machine
+  (`curl`, `wget`, `gh`, `ssh`, `git clone`, a script naming a URL; not
+  `localhost`) and every MCP result.
+
 ## [1.9.2] — 2026-12-05
 
 Highlighted code reads as coloured text in every terminal.
