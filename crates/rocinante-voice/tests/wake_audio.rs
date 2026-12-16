@@ -74,11 +74,22 @@ fn to_16k(pcm: &[f32], rate: u32) -> Vec<f32> {
 }
 
 fn listen(audio: Vec<f32>, interrupting: bool) -> Vec<ListenerEvent> {
+    listen_with(audio, None, interrupting, "Roci")
+}
+
+/// `heard` through the listener as the microphone would deliver it; with
+/// `played`, the speakers report that as they go, for the echo canceller.
+fn listen_with(
+    audio: Vec<f32>,
+    played: Option<Vec<f32>>,
+    interrupting: bool,
+    wake: &str,
+) -> Vec<ListenerEvent> {
     let d = dir();
     let opts = ListenerOptions {
         model: d.join(SttModel::Base.file().file),
         vad: d.join(models::VAD.file),
-        prompt: prompt_for(None, Some("Roci")),
+        prompt: prompt_for(None, Some(wake)),
         pause_ms: 800,
     };
     let (audio_tx, audio_rx) = mpsc::channel();
@@ -91,7 +102,15 @@ fn listen(audio: Vec<f32>, interrupting: bool) -> Vec<ListenerEvent> {
     // Real time-ish: 100 ms chunks, plus trailing silence.
     let mut audio = audio;
     audio.extend(vec![0.0005; 16_000 * 2]);
-    for chunk in audio.chunks(1_600) {
+    let tap = listener.echo_tap();
+    for (k, chunk) in audio.chunks(1_600).enumerate() {
+        if let Some(played) = &played {
+            let part = played.get(k * 1_600..).unwrap_or_default();
+            let part = &part[..part.len().min(1_600)];
+            if !part.is_empty() {
+                tap.played(part.to_vec(), 16_000, Instant::now());
+            }
+        }
         audio_tx.send(chunk.to_vec()).unwrap();
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -185,15 +204,78 @@ async fn the_wake_word_is_heard_over_a_reply() {
         over.iter().any(|t| roci().find_anywhere(t).is_some()),
         "{over:?}"
     );
-    // The reply's own words never pass for the wake word.
-    let echo: Vec<&&str> = over
-        .iter()
-        .filter(|t| !t.to_lowercase().contains("stop"))
+    // The reply's own words, alone, never pass for the wake word.
+    let alone: Vec<f32> = reply.iter().map(|s| s * 0.35).collect();
+    let echo: Vec<String> = listen(alone, true)
+        .into_iter()
+        .filter_map(|e| match e {
+            ListenerEvent::HeardOverReply(t) => Some(t),
+            _ => None,
+        })
         .collect();
     assert!(
         echo.iter().all(|t| roci().find_anywhere(t).is_none()),
         "{echo:?}"
     );
+}
+
+/// A laptop: the reply is louder at the microphone than the person (the
+/// speakers are closer), 30 ms late. Without echo cancellation the wake
+/// word is lost under it; with the played audio reported, it comes through.
+/// `WAKE` picks the word (default "Roci"; "Nkoyo" and "Etukudoh" pass too;
+/// "Celestine" and "Areet" fail even without a reply, on whisper's spelling,
+/// which `/talk wake` learns).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the /talk models in ~/.rocinante/voice"]
+async fn the_wake_word_is_heard_over_a_loud_reply_once_the_echo_is_cancelled() {
+    let word = std::env::var("WAKE").unwrap_or_else(|_| "Roci".into());
+    let wake = rocinante_core::wake::WakeWord::new(&word, &[]).unwrap();
+    let mut synth = synth();
+    for name in ["Easton", "Zoey"] {
+        let path = voice_path(name).await;
+        synth.add_voice_file(name, &path).unwrap();
+    }
+    let reply = say(
+        &synth,
+        "Easton",
+        "I looked through the project and found three places where the cache is \
+         rebuilt on every request, which explains the slow start. I can move the \
+         rebuild into the background and keep serving the old copy meanwhile, so \
+         nothing waits on it, and the first request is answered at once.",
+    );
+    let user = say(&synth, "Zoey", &format!("{word}, stop."));
+    let lag = 16_000 * 30 / 1000;
+    let mut heard: Vec<f32> = (0..reply.len() + lag)
+        .map(|i| {
+            i.checked_sub(lag)
+                .and_then(|j| reply.get(j))
+                .map_or(0.0, |s| s * 0.9)
+        })
+        .collect();
+    // Said six seconds in (the canceller has had time to settle), at half
+    // the echo's level.
+    let at = 16_000 * 6;
+    for (i, s) in user.iter().enumerate() {
+        if let Some(m) = heard.get_mut(at + i) {
+            *m += s * 0.45;
+        }
+    }
+    let caught = |events: &[ListenerEvent]| {
+        let over: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                ListenerEvent::HeardOverReply(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let hit = over.iter().any(|t| wake.find_anywhere(t).is_some());
+        (hit, over)
+    };
+    let (without, over) = caught(&listen_with(heard.clone(), None, true, &word));
+    println!("without echo cancellation ({without}): {over:#?}");
+    let (with, over) = caught(&listen_with(heard, Some(reply), true, &word));
+    println!("with echo cancellation ({with}): {over:#?}");
+    assert!(with, "{over:?}");
 }
 
 /// How often whisper's transcript of "Roci, …" passes the wake word, across

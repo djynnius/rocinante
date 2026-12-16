@@ -97,6 +97,7 @@ fn speak(base: &str, sentences: &[&str]) -> Vec<SpeakerEvent> {
             voice_id: "voice1".into(),
         },
         &speakers,
+        None,
         move |e| {
             let _ = tx.send(e);
         },

@@ -1532,13 +1532,14 @@ impl App {
     /// The wake word, heard while a reply is read aloud, stops the reply
     /// (and a running turn, as Esc does) and opens the conversation.
     fn interrupt_on_wake_word(&mut self, text: &str) -> Vec<Effect> {
+        let reply = self.reply_so_far();
         let Some(v) = &mut self.voice else {
             return vec![];
         };
         let heard = v.speaking
             && v.wake
                 .as_ref()
-                .is_some_and(|w| w.find_anywhere(text).is_some());
+                .is_some_and(|w| w.find_over_reply(text, &reply).is_some());
         tracing::debug!(target: "voice", heard, "over the reply: {text:?}");
         if !heard {
             return vec![];
@@ -1557,6 +1558,23 @@ impl App {
         }
         effects.push(Effect::Talk(TalkCmd::Chime));
         effects
+    }
+
+    /// The reply text since the last message sent: what is being read
+    /// aloud, so its own echo isn't taken for the wake word.
+    fn reply_so_far(&self) -> String {
+        let mut parts: Vec<&str> = self
+            .cells
+            .iter()
+            .rev()
+            .take_while(|c| !matches!(c, Cell::User(_)))
+            .filter_map(|c| match c {
+                Cell::Assistant(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        parts.reverse();
+        parts.join(" ")
     }
 
     /// Send a transcript as the user's message, marked as spoken.
@@ -5402,6 +5420,25 @@ mod tests {
         assert!(!v.speaking && !v.asleep());
         // A late clip after the reply stopped is ignored.
         assert!(voice(&mut a, VoiceMsg::HeardOverReply("Roci".into())).is_empty());
+    }
+
+    #[test]
+    fn a_near_miss_the_reply_doesnt_say_interrupts_it() {
+        let mut a = talking_with_wake();
+        a.voice.as_mut().unwrap().wake = WakeWord::new("Nkoyo", &[]);
+        a.cells.push(Cell::User("tell me a story".into()));
+        a.cells.push(Cell::Assistant(
+            "He didn't fish for sport or for greed, but for the quietude.".into(),
+        ));
+        voice(&mut a, VoiceMsg::Speaking);
+        // The reply's words, misheard or not, do nothing.
+        assert!(voice(&mut a, VoiceMsg::HeardOverReply("for the quietude".into())).is_empty());
+        // "Nkoyo" two letters off, in words the reply doesn't say: stops it.
+        let effects = voice(
+            &mut a,
+            VoiceMsg::HeardOverReply("But for the quietude, the owner of Kyoyo.".into()),
+        );
+        assert_eq!(effects.first(), Some(&Effect::Talk(TalkCmd::Hush)));
     }
 
     #[test]

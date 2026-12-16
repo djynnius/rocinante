@@ -86,10 +86,13 @@ const ECHO_TAIL: Duration = Duration::from_millis(350);
 
 impl Speaker {
     /// Load the engine and open the speakers. Blocking (Phonon loads in
-    /// well under a second; ElevenLabs needs nothing loaded).
+    /// well under a second; ElevenLabs needs nothing loaded). What is
+    /// played is reported to `echo` ([`crate::Listener::echo_tap`]), so the
+    /// listener can take it out of what the microphone hears.
     pub fn start(
         engine: Engine,
         speakers: &Speakers,
+        echo: Option<crate::EchoTap>,
         events: impl Fn(SpeakerEvent) + Send + 'static,
     ) -> Result<Self, String> {
         let (voice, rate) = match engine {
@@ -126,7 +129,7 @@ impl Speaker {
             }
         };
         let cloud = matches!(voice, Voice::Cloud(_));
-        let player = Player::start(speakers, rate)?;
+        let player = Player::start(speakers, rate, echo)?;
         let (tx, rx) = mpsc::channel::<Cmd>();
         let generation = Arc::new(AtomicU64::new(0));
         let stop_now = Arc::new(AtomicBool::new(false));

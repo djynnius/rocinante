@@ -389,8 +389,12 @@ and URLs are smoothed into speech. The status line shows `🔊 replying aloud
 **Interrupting.** Say “Roci” while a reply is being read out: it stops at
 once (a running turn is cancelled too, as with Esc), chimes, and listens
 for what you want instead. Esc and typing a new message stop it as well.
-While it speaks, the microphone listens only for the wake word: it hears
-the reply too, so nothing else you say then is sent. `/talk quiet` keeps
+While it speaks, the microphone listens only for the wake word, so nothing
+else you say then is sent. On a laptop the speakers are louder at the
+microphone than you are, so Rocinante takes what it is playing out of what
+the microphone hears (echo cancellation, as in video calls) before looking
+for the word: you can interrupt without headphones. A word whisper often
+misspells is caught more reliably once taught with `/talk wake <word>`. `/talk quiet` keeps
 replies on screen only; `/talk aloud` reads them out again. With no
 speakers (or `[voice] speak = false`), `/talk` listens and replies stay on
 screen.
@@ -445,6 +449,8 @@ the word to your config. A word of five letters or more also answers to a
 one-letter slip (two from eight letters), since whisper hears less of it
 over a reply; a word that opens with “N” or “M” before a consonant
 (Nkoyo, Ngozi, Mbali) also answers to “Koyo”, “and Koyo” or “in Koyo”.
+Over a reply, a heard word the reply doesn't say gets one more letter
+(“Kyoyo”, “Joyo”), since it is likely you, half drowned by the reply.
 `/talk wake Roci` relearns the default the same way, which helps if “Roci”
 is often missed. `/talk wake` shows the current
 word; `/talk wake off` turns the wake word off, so everything heard is sent

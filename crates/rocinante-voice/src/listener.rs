@@ -19,6 +19,7 @@ use rocinante_llama::whisper::{SAMPLE_RATE, Vad, Whisper};
 
 use crate::capture::{self, Capture};
 use crate::detect::Mic;
+use crate::echo::{self, EchoTap};
 use crate::endpoint::{EndpointConfig, Endpointer, Step, WINDOW};
 use crate::filter;
 
@@ -60,6 +61,8 @@ pub struct Listener {
     interrupting: Arc<AtomicBool>,
     prompt: Arc<Mutex<String>>,
     capture: Option<Capture>,
+    echo: EchoTap,
+    echo_thread: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -91,6 +94,12 @@ impl Listener {
         Self::run(models, opts, rx, Some(capture), events)
     }
 
+    /// Where the speakers report what they play, so it is taken out of
+    /// what the microphone hears (see [`crate::Speaker::start`]).
+    pub fn echo_tap(&self) -> EchoTap {
+        self.echo.clone()
+    }
+
     /// Listen to `audio` (16 kHz mono chunks) instead of a microphone: for
     /// tests and file input. Ends with `Failed` when the sender is dropped.
     pub fn start_with_audio(
@@ -102,14 +111,18 @@ impl Listener {
         Self::run(models, opts, audio, None, events)
     }
 
+    /// The microphone (`heard`) goes through the echo thread, which takes
+    /// out what the speakers played, then to the listening worker.
     fn run(
         (vad, whisper): (Vad, Whisper),
         opts: ListenerOptions,
-        rx: mpsc::Receiver<Vec<f32>>,
+        heard: mpsc::Receiver<Vec<f32>>,
         capture: Option<Capture>,
         events: impl Fn(ListenerEvent) + Send + 'static,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
+        let (clean_tx, rx) = mpsc::channel::<Vec<f32>>();
+        let (echo, echo_thread) = echo::start(heard, clean_tx, stop.clone())?;
         let paused = Arc::new(AtomicBool::new(false));
         let interrupting = Arc::new(AtomicBool::new(false));
         let prompt = Arc::new(Mutex::new(opts.prompt));
@@ -141,6 +154,8 @@ impl Listener {
             interrupting,
             prompt,
             capture,
+            echo,
+            echo_thread: Some(echo_thread),
             worker: Some(worker),
         })
     }
@@ -166,8 +181,12 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Stops the microphone, which also disconnects the worker's channel.
+        // Stops the microphone, which ends the echo thread, which
+        // disconnects the worker's channel.
         drop(self.capture.take());
+        if let Some(echo) = self.echo_thread.take() {
+            let _ = echo.join();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -310,6 +329,11 @@ impl Worker {
         if clip.seen.saturating_sub(clip.speech_at) > CLIP || clip.speech_at == 0 {
             return Ok(());
         }
+        // The same hints as when listening: they name the wake word, which
+        // whisper spells far better with them ("And Koyo" for "Nkoyo", not
+        // "And Coleo"). When it can't make out the audio it may write the
+        // hints back ("Hi Rocinante."), which is harmless: "Rocinante"
+        // never interrupts a reply.
         let prompt = self.prompt.lock().unwrap().clone();
         let samples: Vec<f32> = clip.recent.iter().copied().collect();
         match self.whisper.transcribe(&samples, 0, Some(&prompt)) {

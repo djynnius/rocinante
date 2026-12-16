@@ -21,6 +21,9 @@ sha2 = "0.10"
 # Phonon text-to-speech (Gradium): pure Rust on the `xn` tensor library; the
 # `hf` feature is its JSON tokenizer (no C dependencies).
 ptts = { version = "=0.7.1", default-features = false, features = ["hf"] }
+# Echo cancellation (WebRTC's AEC3, pure Rust): the reply read aloud is taken
+# out of what the microphone hears, so the wake word can interrupt it.
+sonora = "0.3"
 
 # The microphone. Linux has no entry: the release binaries are static (musl)
 # and cannot load the desktop's sound server, so Linux records through

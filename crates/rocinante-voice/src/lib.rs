@@ -15,6 +15,7 @@
 
 mod capture;
 mod detect;
+mod echo;
 pub mod elevenlabs;
 mod endpoint;
 mod filter;
@@ -29,6 +30,7 @@ pub mod speech_text;
 pub mod voices;
 
 pub use detect::{Mic, Speakers, Unavailable, check, find_speakers};
+pub use echo::EchoTap;
 pub use listener::{Listener, ListenerEvent, ListenerOptions, prompt_for};
 pub use models::SttModel;
 pub use speak::{CLOUD_AHEAD, Engine, Speaker, SpeakerEvent, VoiceChoice};

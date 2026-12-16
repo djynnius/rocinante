@@ -984,8 +984,13 @@ async fn start_voice(
                 ),
             };
             let events = tx.clone();
+            // The listener takes what this plays out of what it hears.
+            let echo = match &started {
+                Ok(Ok(listener)) => Some(listener.echo_tap()),
+                _ => None,
+            };
             let loaded = tokio::task::spawn_blocking(move || {
-                rocinante_voice::Speaker::start(engine, &out, move |event| {
+                rocinante_voice::Speaker::start(engine, &out, echo, move |event| {
                     let msg = match event {
                         rocinante_voice::SpeakerEvent::Speaking => VoiceMsg::Speaking,
                         rocinante_voice::SpeakerEvent::Done => VoiceMsg::SpeechDone,
@@ -1261,15 +1266,16 @@ async fn preview_voice(
     };
     let played = tokio::task::spawn_blocking(move || {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let speaker = rocinante_voice::Speaker::start(engine, &out, move |event| match event {
-            SpeakerEvent::Done => {
-                let _ = done_tx.send(Ok(()));
-            }
-            SpeakerEvent::Failed(why) => {
-                let _ = done_tx.send(Err(why));
-            }
-            SpeakerEvent::Speaking => {}
-        })?;
+        let speaker =
+            rocinante_voice::Speaker::start(engine, &out, None, move |event| match event {
+                SpeakerEvent::Done => {
+                    let _ = done_tx.send(Ok(()));
+                }
+                SpeakerEvent::Failed(why) => {
+                    let _ = done_tx.send(Err(why));
+                }
+                SpeakerEvent::Speaking => {}
+            })?;
         speaker.say(line);
         match done_rx.recv_timeout(std::time::Duration::from_secs(20)) {
             Ok(result) => result,

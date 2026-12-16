@@ -62,7 +62,8 @@ Full documentation: **[djynnius.github.io/rocinante](https://djynnius.github.io/
 - **Talk to it**: `/talk` listens hands-free — say “Roci”, speak, pause,
   and what you said is sent as your message — and reads replies aloud in
   your pick of four voices (`/talk voices`), or any ElevenLabs voice
-  with `[voice] tts = "elevenlabs"`. Say “Roci” to interrupt a reply;
+  with `[voice] tts = "elevenlabs"`. Say “Roci” to interrupt a reply, even
+  without headphones (what it plays is taken out of what it hears);
   `/talk wake <word>` teaches your own wake word. `/talk Donald` tells the
   model who it is talking to. Both run locally and are built in:
   whisper.cpp hears you, Phonon (Gradium's 31M-parameter voice, ~10× faster

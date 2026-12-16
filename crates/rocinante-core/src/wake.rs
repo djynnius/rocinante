@@ -208,7 +208,7 @@ impl WakeWord {
             start += 1;
         }
         for at in 0..=start {
-            if let Some(len) = self.form_at(&words.norm, at) {
+            if let Some(len) = self.form_at(&words.norm, at, None) {
                 return Some(words.rest_after(at + len));
             }
             if self.is_default() && words.norm.get(at).is_some_and(|w| w == "rocinante") {
@@ -225,7 +225,27 @@ impl WakeWord {
     pub fn find_anywhere(&self, text: &str) -> Option<String> {
         let words = Words::of(text);
         (0..words.norm.len()).find_map(|at| {
-            self.form_at(&words.norm, at)
+            self.form_at(&words.norm, at, None)
+                .map(|len| words.rest_after(at + len))
+        })
+    }
+
+    /// [`find_anywhere`](Self::find_anywhere) for words heard while `reply`
+    /// is read aloud. Words the reply itself says are its echo; any other
+    /// word may be the person, half drowned by it, so a custom word's forms
+    /// of four letters or more are allowed one more letter of difference
+    /// there ("Nkoyo" heard as "Kyoyo", or its "Koyo" as "Joyo").
+    pub fn find_over_reply(&self, text: &str, reply: &str) -> Option<String> {
+        if let Some(rest) = self.find_anywhere(text) {
+            return Some(rest);
+        }
+        if !self.fuzzy {
+            return None;
+        }
+        let said: std::collections::HashSet<String> = Words::of(reply).norm.into_iter().collect();
+        let words = Words::of(text);
+        (0..words.norm.len()).find_map(|at| {
+            self.form_at(&words.norm, at, Some(&said))
                 .map(|len| words.rest_after(at + len))
         })
     }
@@ -237,8 +257,15 @@ impl WakeWord {
     /// The length in words of the form that starts at `norm[at]`. A custom
     /// word also matches a near miss: the next one to three words, run
     /// together, within a letter of a form of five to seven letters ("Nkoyo"
-    /// heard as "Nkoya" or "N koyo"), or two of a longer one.
-    fn form_at(&self, norm: &[String], at: usize) -> Option<usize> {
+    /// heard as "Nkoya" or "N koyo"), or two of a longer one. With `echo`
+    /// (the words of a reply being read aloud), a span holding a word the
+    /// reply doesn't say gets one more letter, when it is no shorter.
+    fn form_at(
+        &self,
+        norm: &[String],
+        at: usize,
+        echo: Option<&std::collections::HashSet<String>>,
+    ) -> Option<usize> {
         let exact = self
             .forms
             .iter()
@@ -252,12 +279,19 @@ impl WakeWord {
                 return false;
             };
             let heard = span.concat();
+            let extra =
+                usize::from(echo.is_some_and(|said| span.iter().any(|w| !said.contains(w))));
             self.forms.iter().any(|form| {
                 let form = form.concat();
-                let slack = match form.chars().count() {
-                    0..=4 => 0,
-                    5..=7 => 1,
-                    _ => 2,
+                let n = form.chars().count();
+                // The extra letter is a sound misheard, not one lost: a
+                // shorter word ("toyo") doesn't get it.
+                let extra = if heard.chars().count() >= n { extra } else { 0 };
+                let slack = match n {
+                    0..=3 => 0,
+                    4 => extra,
+                    5..=7 => 1 + extra,
+                    _ => 2 + extra,
                 };
                 slack > 0 && edit_distance(&heard, &form) <= slack
             })
@@ -501,6 +535,34 @@ mod tests {
         ] {
             assert_eq!(w.find_anywhere(heard), None, "{heard}");
         }
+    }
+
+    #[test]
+    fn over_a_reply_words_it_doesnt_say_get_one_more_letter() {
+        let w = WakeWord::new("Nkoyo", &[]).unwrap();
+        let reply = "He didn't fish for sport or for greed, but for the quietude.";
+        // Heard live over a reply on a MacBook: "Kyoyo" is two letters off.
+        let heard = "But for the quietude, the owner of Kyoyo.";
+        assert_eq!(w.find_anywhere(heard), None);
+        assert_eq!(w.find_over_reply(heard, reply), Some(String::new()));
+        assert_eq!(
+            w.find_over_reply("Kyoyo, stop the reply", reply),
+            Some("Stop the reply".into())
+        );
+        // The reply's own words never pass for it, however close.
+        assert_eq!(
+            w.find_over_reply("We sailed to Tokyo.", "We sailed to Tokyo."),
+            None
+        );
+        assert_eq!(w.find_over_reply("He sat by the hearth.", reply), None);
+        // A four-letter form ("koyo") gets the letter too ("Joyo", heard
+        // live), unless the reply says it; a shorter heard word doesn't.
+        assert_eq!(w.find_over_reply("Joyo.", reply), Some(String::new()));
+        assert_eq!(w.find_over_reply("Toyo is here", "Toyo is here"), None);
+        assert_eq!(w.find_over_reply("oyo", ""), None);
+        // The default word keeps its measured spellings, no near misses.
+        let roci = WakeWord::new("Roci", &[]).unwrap();
+        assert_eq!(roci.find_over_reply("Rokko, stop", ""), None);
     }
 
     #[test]

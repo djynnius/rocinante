@@ -87,8 +87,13 @@ fn load_layered(
     }
 
     let mut config: Config = figment
-        // LOG is the tracing filter (read by the CLI), not a config key.
-        .merge(Env::prefixed("ROCINANTE_").ignore(&["LOG"]).split("__"))
+        // LOG is the tracing filter (read by the CLI) and ECHO_DUMP a /talk
+        // debugging switch (read by the voice crate), not config keys.
+        .merge(
+            Env::prefixed("ROCINANTE_")
+                .ignore(&["LOG", "ECHO_DUMP"])
+                .split("__"),
+        )
         .extract()
         .map_err(Box::new)?;
     config.untrusted_stripped = stripped;

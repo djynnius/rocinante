@@ -44,7 +44,7 @@ async fn main() {
         model_dir: dir.join(models::PHONON_DIR),
         voice,
     };
-    let speaker = Speaker::start(engine, &speakers, move |e| {
+    let speaker = Speaker::start(engine, &speakers, None, move |e| {
         let _ = tx.send(e);
     })
     .expect("start");

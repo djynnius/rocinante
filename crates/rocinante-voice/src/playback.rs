@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::detect::{Backend, Speakers};
+use crate::echo::EchoTap;
 
 /// Audio waiting to be played, at the output's rate.
 #[derive(Default)]
@@ -29,12 +30,13 @@ enum Inner {
 }
 
 impl Player {
-    /// Open the speakers for mono audio at `rate` Hz.
-    pub fn start(speakers: &Speakers, rate: u32) -> Result<Self, String> {
+    /// Open the speakers for mono audio at `rate` Hz. Everything played is
+    /// reported to `echo`, when there is one.
+    pub fn start(speakers: &Speakers, rate: u32, echo: Option<EchoTap>) -> Result<Self, String> {
         let queue = Arc::new(Mutex::new(Queue::default()));
         let inner = match speakers.backend {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            Backend::Native => Inner::Native(native::Output::start(rate, queue.clone())?),
+            Backend::Native => Inner::Native(native::Output::start(rate, queue.clone(), echo)?),
             #[cfg(target_os = "linux")]
             Backend::Pulse => Inner::Process(process::Output::new(
                 "pacat",
@@ -49,6 +51,7 @@ impl Player {
                 "--rate",
                 rate,
                 queue.clone(),
+                echo,
             )),
             #[cfg(target_os = "linux")]
             Backend::Alsa => Inner::Process(process::Output::new(
@@ -57,6 +60,7 @@ impl Player {
                 "-r",
                 rate,
                 queue.clone(),
+                echo,
             )),
         };
         Ok(Self { queue, inner })
@@ -108,6 +112,7 @@ mod native {
     use cpal::{FromSample, SizedSample};
 
     use super::Queue;
+    use crate::echo::EchoTap;
     use crate::resample::Resampler;
 
     pub struct Output {
@@ -119,14 +124,18 @@ mod native {
     }
 
     impl Output {
-        pub fn start(rate: u32, queue: Arc<Mutex<Queue>>) -> Result<Self, String> {
+        pub fn start(
+            rate: u32,
+            queue: Arc<Mutex<Queue>>,
+            echo: Option<EchoTap>,
+        ) -> Result<Self, String> {
             let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
             let (stop_tx, stop_rx) = mpsc::channel::<()>();
             // cpal streams are not Send: one thread builds, runs and drops it.
             let thread = std::thread::Builder::new()
                 .name("rocinante-speaker".into())
                 .spawn(move || {
-                    let built = build(queue).and_then(|(stream, device_rate)| {
+                    let built = build(queue, echo).and_then(|(stream, device_rate)| {
                         stream
                             .play()
                             .map_err(|e| format!("cannot start the speakers: {e}"))?;
@@ -185,7 +194,10 @@ mod native {
         }
     }
 
-    fn build(queue: Arc<Mutex<Queue>>) -> Result<(cpal::Stream, u32), String> {
+    fn build(
+        queue: Arc<Mutex<Queue>>,
+        echo: Option<EchoTap>,
+    ) -> Result<(cpal::Stream, u32), String> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or("no speakers found")?;
@@ -197,18 +209,30 @@ mod native {
         let config = supported.config();
         let err = |e: cpal::Error| tracing::warn!(target: "voice", "speakers: {e}");
         let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => {
-                device.build_output_stream(config, fill::<f32>(channels, queue), err, None)
-            }
-            cpal::SampleFormat::I16 => {
-                device.build_output_stream(config, fill::<i16>(channels, queue), err, None)
-            }
-            cpal::SampleFormat::U16 => {
-                device.build_output_stream(config, fill::<u16>(channels, queue), err, None)
-            }
-            cpal::SampleFormat::I32 => {
-                device.build_output_stream(config, fill::<i32>(channels, queue), err, None)
-            }
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                config,
+                fill::<f32>(channels, rate, queue, echo.clone()),
+                err,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_output_stream(
+                config,
+                fill::<i16>(channels, rate, queue, echo.clone()),
+                err,
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_output_stream(
+                config,
+                fill::<u16>(channels, rate, queue, echo.clone()),
+                err,
+                None,
+            ),
+            cpal::SampleFormat::I32 => device.build_output_stream(
+                config,
+                fill::<i32>(channels, rate, queue, echo.clone()),
+                err,
+                None,
+            ),
             other => {
                 return Err(format!(
                     "the speakers' sample format {other} isn't supported"
@@ -221,19 +245,34 @@ mod native {
     }
 
     /// Fill each frame from the queue (mono to every channel), silence when
-    /// it runs dry.
+    /// it runs dry, and report it all (silence too: the echo canceller
+    /// wants an unbroken stream) with when it will sound.
     fn fill<T>(
         channels: usize,
+        rate: u32,
         queue: Arc<Mutex<Queue>>,
+        echo: Option<EchoTap>,
     ) -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + Send + 'static
     where
         T: SizedSample + FromSample<f32>,
     {
-        move |data: &mut [T], _| {
-            let mut q = queue.lock().unwrap();
-            for frame in data.chunks_mut(channels.max(1)) {
-                let s = q.samples.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                frame.fill(T::from_sample(s));
+        move |data: &mut [T], info| {
+            let mut played = Vec::with_capacity(data.len() / channels.max(1));
+            {
+                let mut q = queue.lock().unwrap();
+                for frame in data.chunks_mut(channels.max(1)) {
+                    let s = q.samples.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                    frame.fill(T::from_sample(s));
+                    played.push(s);
+                }
+            }
+            if let Some(echo) = &echo {
+                let ts = info.timestamp();
+                let ahead = ts
+                    .playback
+                    .duration_since(ts.callback)
+                    .min(Duration::from_millis(200));
+                echo.played(played, rate, std::time::Instant::now() + ahead);
             }
         }
     }
@@ -248,6 +287,7 @@ mod process {
     use std::time::{Duration, Instant};
 
     use super::Queue;
+    use crate::echo::EchoTap;
 
     /// What the writer thread shares with the player.
     struct State {
@@ -274,6 +314,7 @@ mod process {
             rate_flag: &'static str,
             rate: u32,
             queue: Arc<Mutex<Queue>>,
+            echo: Option<EchoTap>,
         ) -> Self {
             let state = Arc::new((
                 Mutex::new(State {
@@ -287,7 +328,7 @@ mod process {
                 let state = state.clone();
                 std::thread::Builder::new()
                     .name("rocinante-speaker".into())
-                    .spawn(move || writer(program, args, rate_flag, rate, queue, &state))
+                    .spawn(move || writer(program, args, rate_flag, rate, queue, echo, &state))
                     .ok()
             };
             Self { state, thread }
@@ -329,6 +370,7 @@ mod process {
         rate_flag: &str,
         rate: u32,
         queue: Arc<Mutex<Queue>>,
+        echo: Option<EchoTap>,
         state: &(Mutex<State>, Condvar),
     ) {
         loop {
@@ -380,7 +422,11 @@ mod process {
             let mut st = state.0.lock().unwrap();
             let secs = chunk.len() as f64 / rate as f64;
             let now = Instant::now();
-            st.sounding_until = st.sounding_until.max(now) + Duration::from_secs_f64(secs);
+            let starts = st.sounding_until.max(now);
+            st.sounding_until = starts + Duration::from_secs_f64(secs);
+            if ok && let Some(echo) = &echo {
+                echo.played(chunk, rate, starts + LATENCY);
+            }
             // Hand stdin back unless stop() killed the child meanwhile.
             if ok
                 && let Some(child) = st.child.as_mut()
@@ -404,7 +450,7 @@ mod tests {
     #[ignore]
     fn speakers_drain_queued_audio_and_stop_clears_it() {
         let speakers = crate::detect::find_speakers().expect("speakers");
-        let player = Player::start(&speakers, 24_000).expect("open speakers");
+        let player = Player::start(&speakers, 24_000, None).expect("open speakers");
         assert!(player.is_idle());
         player.play(&vec![0.0; 12_000]); // 0.5 s
         assert!(!player.is_idle(), "queued");

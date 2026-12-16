@@ -4,6 +4,25 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.10.2] — 2026-12-16
+
+The wake word interrupts a reply read aloud through the computer's own
+speakers, not only on headphones.
+
+### Fixed
+- **Interrupting a spoken reply without headphones.** On a laptop the
+  speakers are louder at the microphone than the person speaking, so the
+  wake word was lost under the reply (whisper wrote the reply instead).
+  What the speakers play is now taken out of what the microphone hears,
+  with WebRTC's echo canceller (AEC3, in pure Rust), tuned to keep the
+  speaker's words rather than to remove every trace of the reply. On a
+  MacBook's own speakers the default “Roci” interrupted 5 of 5 tries (none
+  before), and a reply that said “Rosie” for a minute never interrupted
+  itself.
+- **Near misses over a reply.** A custom wake word heard in words the reply
+  doesn't say gets one more letter of slack (“Nkoyo” heard as “Kyoyo” or
+  “Joyo”); the reply's own words never count.
+
 ## [1.10.1] — 2026-12-15
 
 Local models get as much context as fits in memory, cloud models the
