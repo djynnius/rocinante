@@ -436,6 +436,9 @@ fn prepare(held: &mut Option<Held>, job: &Job) -> Result<(), String> {
         // SAFETY: model is live; err receives a shim string on failure.
         let session = unsafe { ffi::rcn_session_new(h.model, n_ctx, threads, &mut err) };
         if session.is_null() {
+            // Without a context the model is unusable: free its weights too,
+            // or they stay in memory with nothing shown as loaded.
+            *held = None;
             // SAFETY: err is null or a shim string.
             return Err(unsafe { ffi::take_string(err) }
                 .unwrap_or_else(|| "could not create a llama.cpp context".into()));
@@ -585,6 +588,17 @@ fn run_turn(h: &mut Held, job: &Job) {
         }
     };
     if let Some(message) = result.error {
+        // A decode that failed on the GPU (out of memory, most often)
+        // leaves llama.cpp's backend in an error state that only a new
+        // context recovers from: free this one, and the next turn builds
+        // it again. Its memory is released meanwhile.
+        if message.starts_with("llama.cpp failed") || message.starts_with("llama.cpp:") {
+            // SAFETY: freed once; the session is replaced on the next turn.
+            unsafe { ffi::rcn_session_free(h.session) };
+            h.session = std::ptr::null_mut();
+            h.session_key = (0, 0);
+            tracing::warn!(target: "llama", "{message} — the context is rebuilt on the next turn");
+        }
         let _ = job.tx.send(Err(ProviderError::Api {
             status: 500,
             message,

@@ -13,8 +13,8 @@ use rocinante_core::agent::events::{Addr, MemberStatus};
 
 use crate::app::{
     App, Cell, FileCompleter, MARGIN_X, MARGIN_Y, MAX_INPUT_ROWS, ModelPicker, PermissionPrompt,
-    QUIT_WINDOW, RightPane, SIDEBAR_GAP, SIDEBAR_WIDTH, STATUS_HEIGHT, VoiceState, VoiceView,
-    member_status_text, transcript_lines, wrap_text,
+    QUIT_WINDOW, RamSlider, RightPane, SIDEBAR_GAP, SIDEBAR_WIDTH, STATUS_HEIGHT, VoiceState,
+    VoiceView, member_status_text, transcript_lines, wrap_text,
 };
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -91,6 +91,9 @@ pub fn view(app: &App, frame: &mut Frame) {
     }
     if let Some(picker) = &app.model_picker {
         draw_model_picker(picker, frame);
+    }
+    if let Some(slider) = &app.ram_slider {
+        draw_ram_slider(slider, frame);
     }
     if let Some(completer) = &app.file_completer {
         draw_file_completer(completer, frame);
@@ -982,6 +985,115 @@ fn draw_model_picker(picker: &ModelPicker, frame: &mut Frame) {
             .style(Style::new().bg(POPUP_BG)),
         rect,
     );
+}
+
+/// The `/ram` overlay: the five profiles in a row, ←→ to choose, with
+/// what the chosen one allows and, when a model is waiting, whether it
+/// would fit.
+fn draw_ram_slider(slider: &RamSlider, frame: &mut Frame) {
+    let area = frame.area();
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut row: Vec<Span> = vec![Span::raw(" ")];
+    for (i, choice) in slider.profiles.iter().enumerate() {
+        if i > 0 {
+            row.push(Span::styled(" ── ", dim));
+        }
+        let name = choice.profile.name();
+        if i == slider.selected {
+            row.push(Span::styled(
+                format!("[{name}]"),
+                Style::new().fg(BRAND_MAGENTA).add_modifier(Modifier::BOLD),
+            ));
+        } else if i == slider.current {
+            row.push(Span::styled(
+                format!(" {name} "),
+                Style::new().fg(Color::White),
+            ));
+        } else {
+            row.push(Span::styled(
+                format!(" {name} "),
+                Style::new().fg(Color::Gray),
+            ));
+        }
+    }
+    let row_width: usize = row.iter().map(|s| s.content.chars().count()).sum();
+    let width = (row_width as u16 + 6).clamp(44, area.width.saturating_sub(4).max(44));
+    let inner = width.saturating_sub(4) as usize;
+
+    let chosen = &slider.profiles[slider.selected];
+    let mut lines = vec![Line::from(row), Line::raw("")];
+    let mut head = format!("{} · up to {}", chosen.profile.name(), chosen.limit);
+    if slider.selected == slider.current {
+        head.push_str(" · in use");
+    }
+    lines.push(Line::styled(
+        head,
+        Style::new().add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::styled(
+        chosen.profile.blurb().to_string(),
+        Style::new().fg(Color::Gray),
+    ));
+    if let Some(pending) = &slider.pending {
+        lines.push(Line::raw(""));
+        for part in wrap_plain(&pending.why.replace('`', ""), inner) {
+            lines.push(Line::raw(part));
+        }
+        let verdict = match chosen.fits {
+            Some(true) => Span::styled(
+                format!(
+                    "✓ fits — Enter saves {} and switches",
+                    chosen.profile.name()
+                ),
+                Style::new().fg(Color::Green),
+            ),
+            _ => Span::styled(
+                "✗ still too big with this profile".to_string(),
+                Style::new().fg(Color::Red),
+            ),
+        };
+        lines.push(Line::from(verdict));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        format!("this machine: {}", slider.machine),
+        dim,
+    ));
+    lines.push(Line::styled("←→ choose · enter save · esc cancel", dim));
+
+    let rect = centered(area, width, lines.len() as u16 + 2);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(BRAND_MAGENTA))
+        .padding(Padding::horizontal(1))
+        .title(" /ram · memory profile ");
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::new().bg(POPUP_BG)),
+        rect,
+    );
+}
+
+/// Greedy word wrap of plain text to `width` columns.
+fn wrap_plain(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let fits = line.chars().count() + 1 + word.chars().count() <= width.max(1);
+        if !line.is_empty() && !fits {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
 }
 
 /// The `@`-file autocomplete overlay: a centered list of matching project

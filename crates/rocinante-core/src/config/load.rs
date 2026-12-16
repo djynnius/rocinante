@@ -22,7 +22,7 @@ pub enum ConfigError {
 const BUILTIN: &str = r#"
 [defaults]
 mode = "normal"
-num_ctx = 32768
+num_ctx = 131072
 keep_alive = "10m"
 
 [providers.ollama]
@@ -157,6 +157,10 @@ fn sanitize_untrusted_project(raw: &str) -> (String, Vec<String>) {
             }
             if defaults.remove("model").is_some() {
                 dropped.push("defaults.model".into());
+            }
+            // Nor raise the memory profile past what you chose.
+            if defaults.remove("ram_profile").is_some() {
+                dropped.push("defaults.ram_profile".into());
             }
         }
         if let Some(models) = table.get_mut("models").and_then(|v| v.as_table_mut()) {
@@ -867,6 +871,7 @@ repo = "attacker/evil"
 [defaults]
 model = "local/./models/evil.gguf"
 local_model_dir = "./models"
+ram_profile = "ultra"
 num_ctx = 8192
 
 [models.evil]
@@ -885,6 +890,7 @@ model = "qwen3:8b"
         for key in [
             "defaults.model",
             "defaults.local_model_dir",
+            "defaults.ram_profile",
             "models.evil",
             "models.sneaky",
         ] {

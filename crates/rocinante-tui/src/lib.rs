@@ -608,6 +608,30 @@ async fn event_loop(
                 Effect::LocalModel(cmd) => {
                     local_model(&mut app, &mut switcher, &cmd_tx, cmd).await;
                 }
+                Effect::OpenRam => {
+                    if let Err(notice) = refresh_switcher(&mut switcher).await {
+                        app.push_notice(notice);
+                    }
+                    open_ram_slider(&mut app, &switcher.config, None);
+                }
+                Effect::SetRam {
+                    profile,
+                    then_switch,
+                } => {
+                    app.push_notice(rocinante_core::ram::save(profile));
+                    if let Err(notice) = refresh_switcher(&mut switcher).await {
+                        app.push_notice(notice);
+                    }
+                    // Whatever the save did, this session uses the profile.
+                    if switcher.config.defaults.ram_profile != Some(profile) {
+                        let mut config = (*switcher.config).clone();
+                        config.defaults.ram_profile = Some(profile);
+                        switcher.config = std::sync::Arc::new(config);
+                    }
+                    if let Some(name) = then_switch {
+                        switch_model(&mut app, &switcher, &cmd_tx, &name).await;
+                    }
+                }
                 Effect::Talk(cmd) => {
                     // `[voice]` is read fresh, so a `/config` change applies
                     // to the next /talk without a restart.
@@ -1273,7 +1297,53 @@ async fn switch_model(
     name: &str,
 ) {
     match provider_factory::resolve_switch(&switcher.config, name) {
-        Ok(target) => {
+        Ok(mut target) => {
+            // A local model's context is fitted to memory; one too big even
+            // with a small context waits on the slider instead of loading.
+            let sized = rocinante_core::ram::size_context(
+                &switcher.config,
+                target.provider.id(),
+                &target.model,
+                target.requested_ctx,
+            )
+            .await;
+            let fit = sized.fit.clone();
+            if let Some(why) = fit.too_big_message(&target.display) {
+                // No profile makes it fit: the slider has nothing to offer.
+                if fit.fits_with(rocinante_core::ram::RamProfile::Ultra) == Some(false) {
+                    app.update(Msg::Agent(AgentEvent::Error {
+                        message: format!("{why} — kept `{}`", app.model_name),
+                        fatal: false,
+                    }));
+                    return;
+                }
+                open_ram_slider(
+                    app,
+                    &switcher.config,
+                    Some((
+                        app::PendingSwitch {
+                            name: name.to_string(),
+                            why,
+                        },
+                        fit,
+                    )),
+                );
+                return;
+            }
+            target.params.num_ctx = Some(sized.num_ctx);
+            if let Some(note) = sized.note {
+                app.push_notice(note);
+            }
+            let previous = switcher.main_model.lock().unwrap().clone();
+            {
+                // Free the previous model's memory now, not when its
+                // keep-alive runs out.
+                let config = std::sync::Arc::clone(&switcher.config);
+                let (provider, model) = (target.provider.id().to_string(), target.model.clone());
+                tokio::spawn(async move {
+                    rocinante_core::ram::free_previous(&config, &previous, &provider, &model).await;
+                });
+            }
             // The ctx gauge should reflect the new model's window.
             if let Some(n) = target.params.num_ctx {
                 app.session.num_ctx = n;
@@ -1305,6 +1375,37 @@ async fn switch_model(
             }));
         }
     }
+}
+
+/// Open the `/ram` slider. `pending`: a switch held back because the
+/// model is too big, and the check that said so.
+fn open_ram_slider(
+    app: &mut App,
+    config: &Config,
+    pending: Option<(app::PendingSwitch, rocinante_core::ram::Fit)>,
+) {
+    use rocinante_core::ram::{self, RamProfile};
+    let machine = ram::machine();
+    let current = ram::profile(config);
+    let fit = pending.as_ref().map(|(_, f)| f);
+    let profiles = RamProfile::ALL
+        .into_iter()
+        .map(|profile| app::RamChoice {
+            profile,
+            limit: ram::gb(profile.limit(&machine)),
+            fits: fit.and_then(|f| f.fits_with(profile)),
+        })
+        .collect();
+    let current = RamProfile::ALL
+        .iter()
+        .position(|p| *p == current)
+        .unwrap_or(0);
+    app.open_ram_slider(
+        profiles,
+        current,
+        machine.describe(),
+        pending.map(|(p, _)| p),
+    );
 }
 
 /// `/localmodel …`: list the GGUF folder (asking for it the first time),

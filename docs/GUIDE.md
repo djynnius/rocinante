@@ -104,6 +104,7 @@ adapts instead of stalling.
 | `/model` | open the model picker overlay (↑↓ move, Enter switch, Esc close); rows read `model  (alias)` |
 | `/model <n\|name\|provider/model>` | hot-switch the main model directly, context preserved |
 | `/localmodel` | pick a GGUF model from your model folder — run in-process by the embedded llama.cpp (asks for the folder the first time); `/localmodel <name\|path.gguf>` switches directly, `/localmodel alias <alias> <model>` saves an alias, `/localmodel dir [path]` changes the folder (see Local models) |
+| `/ram [low\|medium\|high\|xhigh\|ultra]` | memory profile: how much memory a local model may take. Bare opens the slider (←→ choose, Enter save, Esc cancel); with a name, sets it (see Memory profiles) |
 | `/talk [name]` | hands-free voice: say “Roci”, then speak; a short pause sends it, and replies are read aloud (`/talk Donald` tells the model who is talking; `/talk quiet` / `/talk aloud` switch the spoken replies; `/talk voices` / `/talk voice <name>` choose the voice; `/talk wake <word>` teaches a new wake word; `/talk` again or `/talk off` stops — see Talking) |
 | `/mode normal\|auto\|plan` | switch permission mode |
 | `/think on\|off` | extended thinking (dim reasoning stream) |
@@ -162,7 +163,9 @@ item in order: `y` runs it, `n` skips to the next, Esc pauses the prompts while
 keeping the queue. (To stop the current turn instead, press Esc while it runs.)
 
 The transcript renders markdown: headers, lists, blockquotes, inline
-**bold**/*italic*/`code`/links, GitHub-style tables (`|…|` rows with a
+**bold**/*italic*/`code`/links, math (`$\approx 5\text{ GB}$` shows as
+≈ 5 GB; underscores inside a word, as in `Q4_K_M`, are never emphasis; on a
+`screen` terminal, which has no italic, emphasis is coloured instead), GitHub-style tables (`|…|` rows with a
 `|---|` separator are drawn as aligned columns with a header rule, sized to
 fit the pane), and fenced code. Code is highlighted in Monokai by the
 fence's language tag (`rust`, `py`, `toml` and the rest of bat's
@@ -247,8 +250,8 @@ start in seconds.
 Apple Silicon. On x86-64 the CPU needs AVX2 (Intel Haswell / AMD Excavator,
 2013 or later); on older chips Rocinante says so instead of loading. The
 context size comes from `num_ctx` (the model's alias, else `[defaults]
-num_ctx`), capped at what the model was trained for. A large model with a
-large `num_ctx` needs RAM for both, so lower `num_ctx` if a load fails.
+num_ctx`), capped at what the model was trained for and at what fits in
+memory (see Memory profiles).
 
 The picker skips multimodal projector files (`mmproj-*`), vocabulary-only files
 (`ggml-vocab-*`), hidden folders and the later parts of split models
@@ -256,6 +259,84 @@ The picker skips multimodal projector files (`mmproj-*`), vocabulary-only files
 `.rocinante/config.toml` can never point Rocinante at a local model file (see
 Workspace trust): llama.cpp parses GGUF files in-process, so only you choose
 which ones it opens.
+
+## Memory profiles
+
+A local model takes memory for its weights and for its context, and a model
+that doesn't fit fails partway through a reply, or slows the whole machine.
+The memory profile is how much a local model may take:
+
+| Profile | Up to | Fits |
+|---|---|---|
+| Low | 2 GB | cloud models, and only the smallest local ones |
+| Medium | 6 GB | small local models (Phi-3, TinyLlama, ~3B) |
+| High | 12 GB | 7–8B local models |
+| xHigh | 20 GB | 13–20B local models, or long contexts |
+| Ultra | 32 GB, or three-quarters of the machine if more | 27–32B local models and up |
+
+**Picked for you.** The first launch picks the largest profile that fits in
+three-quarters of the machine's memory (or in an NVIDIA GPU's memory, when
+that is larger), saves it as `[defaults] ram_profile`, and says which: a 16 GB
+machine gets High, a 32 GB one xHigh, 48 GB and up Ultra.
+
+**A local model's context is fitted to memory.** For a local model,
+`num_ctx` is the most context you want, not a fixed size. Before the model
+loads, Rocinante works out what it needs: the GGUF file's size (or the size
+Ollama lists), plus its context, read from the model's own metadata
+(sliding-window and hybrid models keep less, and Ollama keeps one context
+per parallel slot, `OLLAMA_NUM_PARALLEL`), plus a little for llama.cpp's
+working buffers. It then runs with the largest context, up to `num_ctx` and
+what the model was trained for, that fits the profile, and says so once
+when that is less than asked:
+
+```
+local/Phi-4-mini-instruct-Q4_K_M runs with 63488 tokens of context: 131072
+would need 18.9 GB, more than the 10.7 GB this machine lets a model use
+```
+
+The main agent, its helpers, the critic and the context gauge all use that
+size, so a large `num_ctx` (even `1000000`) means "as much as fits" and
+never runs a model out of memory.
+
+**A model too big even with 8192 tokens of context** doesn't load: `/model`
+and `/localmodel` open the `/ram` slider instead, on the smallest profile
+that fits it, and Enter saves that profile and switches. Esc keeps the model
+you had. When no profile would fit, you're told what it needs and why:
+
+```
+local/medgemma-2-26B needs about 18.3 GB even with 8192 tokens of context
+(15.8 GB of weights + 1.6 GB of context); the High memory profile allows
+12 GB — a smaller model would fit
+```
+
+On a Mac the GPU may use only about two-thirds of the memory (three-quarters
+above 36 GB), whatever the profile: llama.cpp runs out of GPU memory past
+that, so a model is checked against it too. A model above it runs through
+Ollama (which moves layers to the CPU when the GPU is full), or with
+`[providers.local] gpu_layers = 0`.
+
+A crew member on a local model gets the same fitting; one too big even with
+a small context is refused with the reason, so the main model can delegate
+to a cloud or smaller model instead. An Ollama server on another machine,
+and every cloud model, don't use this machine's memory and aren't checked.
+
+**Cloud models.** For a cloud model `num_ctx` is the conversation's budget:
+how much it holds before older turns are summarized. An Ollama `:cloud`
+model (or any model on another Ollama server) gets your `num_ctx`, but no
+more than the window Ollama reports for it (`glm-5.4:cloud`: 1,048,576;
+`gemma4:31b-cloud`: 262,144). Other providers (Anthropic, OpenAI, NVIDIA,
+Bedrock, Gemini…) don't say, so they get their alias's `num_ctx`, else
+`[defaults] num_ctx` up to 131072: a budget past the model's real window
+would fail before summarizing starts, so give a model with a bigger window
+its own `num_ctx` in `[models]`.
+
+**Switching models frees memory.** When `/model` leaves an Ollama model on
+this machine, Rocinante asks Ollama to unload it now instead of keeping it for
+`keep_alive`; leaving a GGUF for a model that isn't one frees it too. And when
+a reply runs out of GPU memory anyway, the next one starts with a fresh
+llama.cpp context instead of failing again.
+
+`/ram` opens the slider; `/ram xhigh` sets a profile directly.
 
 ## Talking (voice input)
 
@@ -499,12 +580,13 @@ restart.
 [defaults]
 # model = "qwen3:8b"      # start here when no model is remembered (optional)
 mode = "normal"           # normal | auto | plan
-num_ctx = 32768           # context budget (VRAM is the real ceiling)
+num_ctx = 131072          # most context wanted: local models get what fits; cloud see Memory profiles
 keep_alive = "10m"        # Ollama model residency
 think = false             # extended thinking by default (local models)
 effort = "high"           # reasoning tier: low | medium | high
 mouse = true              # wheel scrolls what's under the pointer (Shift+drag selects)
 local_model_dir = "~/Models"  # GGUF folder for /localmodel (asked for the first time)
+ram_profile = "high"      # low | medium | high | xhigh | ultra; picked from this machine on first launch (/ram)
 
 [providers.ollama]
 type = "ollama"
@@ -1120,6 +1202,7 @@ its security-relevant keys, keeping only the harmless ones:
 | `permissions.allow`, `skills.extra_dirs` | rest of `[defaults]`, `[skills]` |
 | `defaults.mode` (could force `auto`), `defaults.model` (could pick a paid model to start on) | |
 | `defaults.local_model_dir`, and any `[models]` entry that loads a local GGUF (llama.cpp parses the file in-process) | |
+| `defaults.ram_profile` (could raise the memory limit you chose) | |
 
 When anything is dropped you get a startup notice listing it. If you trust the
 repo, run **`/trust`** (remembered per-project in `~/.rocinante/trust.toml`) and

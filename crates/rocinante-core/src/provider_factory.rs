@@ -233,6 +233,8 @@ pub struct SwitchTarget {
     pub params: GenParams,
     /// A name that resolves back to this model: see [`canonical_name`].
     pub name: String,
+    /// The context it asks for before fitting (`ram::size_context`).
+    pub requested_ctx: u32,
 }
 
 pub fn resolve_switch(config: &Config, name: &str) -> Result<SwitchTarget, FactoryError> {
@@ -241,6 +243,7 @@ pub fn resolve_switch(config: &Config, name: &str) -> Result<SwitchTarget, Facto
     let display = display_name(config, name, &resolved.model);
     Ok(SwitchTarget {
         provider: resolved.provider,
+        requested_ctx: requested_ctx(config, &resolved.model),
         name: canonical_name(config, name, &resolved.model),
         model: resolved.model.model,
         display,
@@ -572,17 +575,41 @@ pub fn critic_model(
     })
 }
 
+/// The conversation budget for a cloud model that sets no `num_ctx` of its
+/// own: today's cloud models have at least this window.
+pub const CLOUD_NUM_CTX: u32 = 131_072;
+
+/// The context `name` asks for before fitting: its own `num_ctx`, else
+/// `[defaults] num_ctx` (what `ram::size_context` takes).
+pub fn requested_ctx(config: &Config, model: &ModelConfig) -> u32 {
+    model.num_ctx.unwrap_or(config.defaults.num_ctx)
+}
+
 /// Generation params for a resolved model, applying config defaults.
 /// `keep_alive` only matters for local models.
 pub fn gen_params(config: &Config, model: &ModelConfig, is_local: bool) -> GenParams {
-    // The embedded llama.cpp sizes its context from num_ctx like Ollama.
+    // Ollama and the embedded llama.cpp allocate their context from
+    // num_ctx: it is the most asked for, and `ram::size_context` (run on
+    // every switch and delegation) may have fitted it to memory or to the
+    // model's window. Other providers take no num_ctx on the wire; for them
+    // it is the conversation's budget (when to compact): the model's own
+    // `num_ctx`, else at most CLOUD_NUM_CTX, since a window past the
+    // model's own fails before compaction starts.
     let sized = is_local || is_llama_provider(config, &model.provider);
+    let num_ctx = if sized {
+        let requested = model.num_ctx.unwrap_or(config.defaults.num_ctx);
+        crate::ram::sized_ctx(config, &model.provider, &model.model, requested).unwrap_or(requested)
+    } else {
+        model
+            .num_ctx
+            .unwrap_or_else(|| config.defaults.num_ctx.min(CLOUD_NUM_CTX))
+    };
     GenParams {
         temperature: model.temperature,
         top_p: model.top_p,
         top_k: model.top_k,
         max_tokens: None,
-        num_ctx: sized.then(|| model.num_ctx.unwrap_or(config.defaults.num_ctx)),
+        num_ctx: Some(num_ctx),
         keep_alive: is_local.then(|| config.defaults.keep_alive.clone()),
         think: config.defaults.think.then_some(true),
         effort: config.defaults.effort,
@@ -752,6 +779,47 @@ myalias = { provider = "ollama", model = "some:tag", num_ctx = 4096 }
         // A pin still wins.
         let sub = default_sub_model(&config, Some("gemma4:4b"), "ollama/qwen3:8b").unwrap();
         assert_eq!(sub.model, "gemma4:4b");
+    }
+
+    #[test]
+    fn cloud_models_get_a_real_budget_and_local_ones_their_fitted_size() {
+        let missing = std::path::Path::new("/nonexistent/a.toml");
+        let mut config = crate::config::load_from(missing, missing).unwrap();
+        let m = |provider: &str, num_ctx| ModelConfig {
+            provider: provider.into(),
+            model: "m".into(),
+            num_ctx,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+        };
+        // Not the hidden 32k any more: the model's own, else at most 128k.
+        assert_eq!(
+            gen_params(&config, &m("nvidia", Some(300_000)), false).num_ctx,
+            Some(300_000)
+        );
+        assert_eq!(
+            gen_params(&config, &m("nvidia", None), false).num_ctx,
+            Some(CLOUD_NUM_CTX)
+        );
+        config.defaults.num_ctx = 1_000_000;
+        assert_eq!(
+            gen_params(&config, &m("nvidia", None), false).num_ctx,
+            Some(CLOUD_NUM_CTX)
+        );
+        config.defaults.num_ctx = 16_384;
+        assert_eq!(
+            gen_params(&config, &m("nvidia", None), false).num_ctx,
+            Some(16_384)
+        );
+        // Local: what was asked for until sized, then the fitted size.
+        config.defaults.num_ctx = 1_000_000;
+        let local = ModelConfig {
+            model: "never-sized-in-another-test".into(),
+            ..m("ollama", None)
+        };
+        assert_eq!(gen_params(&config, &local, true).num_ctx, Some(1_000_000));
+        assert_eq!(requested_ctx(&config, &local), 1_000_000);
     }
 
     #[test]

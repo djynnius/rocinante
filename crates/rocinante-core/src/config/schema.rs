@@ -95,6 +95,12 @@ pub struct Defaults {
     /// Asked for the first time `/localmodel` runs; `~` is expanded.
     #[serde(default)]
     pub local_model_dir: Option<String>,
+    /// How much memory a local model may take (low | medium | high | xhigh
+    /// | ultra): a bigger one opens the profile slider instead of loading.
+    /// Picked from this machine on first launch and saved; `/ram` changes
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_profile: Option<crate::ram::RamProfile>,
 }
 
 impl Default for Defaults {
@@ -102,7 +108,7 @@ impl Default for Defaults {
         Self {
             model: None,
             mode: Mode::Normal,
-            num_ctx: 32_768,
+            num_ctx: 131_072,
             keep_alive: "10m".into(),
             think: false,
             effort: rocinante_providers::Effort::High,
@@ -110,6 +116,7 @@ impl Default for Defaults {
             builtin_skills: true,
             mouse: true,
             local_model_dir: None,
+            ram_profile: None,
         }
     }
 }

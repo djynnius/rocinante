@@ -4,6 +4,65 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.10.1] — 2026-12-15
+
+Local models get as much context as fits in memory, cloud models the
+budget they're configured for, and replies with math or `Q4_K_M`-style
+names read correctly.
+
+### Added
+- **Memory profiles** (`[defaults] ram_profile`, `/ram`): how much memory
+  a local model may take, from Low (2 GB) through Medium (6), High (12),
+  xHigh (20) to Ultra (32 GB, or three-quarters of a bigger machine). The
+  first launch picks the largest that fits in three-quarters of the
+  machine's memory (or an NVIDIA GPU's, when larger) and saves it.
+- **A local model's context is fitted to memory.** `num_ctx` is now the
+  most context wanted: a local model runs with the largest context, up to
+  that and what it was trained for, that fits the profile, and says so when
+  that is less (`Phi-4-mini runs with 63488 tokens of context: 131072 would
+  need 18.9 GB…`). What it needs is worked out from its weights and its
+  metadata (sliding-window and hybrid models keep less; Ollama keeps a
+  context per parallel slot). On a Mac the GPU's limit (about two-thirds of
+  memory up to 36 GB) counts too, for llama.cpp on the GPU. The main agent,
+  helpers, crew, critic and context gauge all use the fitted size.
+- **A model too big even with 8192 tokens of context** opens the `/ram`
+  slider (←→ choose, Enter saves and switches, Esc keeps the current
+  model); when no profile would fit, it says what the model needs and why.
+  A too-big starting model is named at launch, and a helper or crew member
+  on one is refused with the reason.
+- **Cloud models get a real context budget.** Anthropic, OpenAI, NVIDIA,
+  Bedrock and Gemini models were budgeted at 32k whatever their `num_ctx`
+  said, so long conversations were summarized early; they now get their
+  alias's `num_ctx`, else `[defaults] num_ctx` up to 131072. Ollama `:cloud`
+  models get `num_ctx` up to the window Ollama reports for them.
+
+### Changed
+- **`[defaults] num_ctx` defaults to 131072** (was 32768): local models
+  take only what fits, so a larger default is safe.
+- **Switching models frees memory now**: leaving an Ollama model on this
+  machine unloads it (only when it is loaded), and leaving a GGUF for a
+  model that isn't one frees it, instead of holding them for `keep_alive`.
+
+### Fixed
+- **A GGUF whose context could not be created no longer stays in
+  memory.** The model's weights were kept, several GB, with nothing shown
+  as loaded.
+- **A reply that runs out of GPU memory no longer breaks the ones after
+  it.** llama.cpp's Metal backend stays in an error state after a failed
+  decode; the context is now rebuilt on the next turn.
+- **A project's config can't raise the memory profile** until you
+  `/trust` it.
+- **Underscores inside a word stay as typed.** `Q4_K_M` showed as
+  `Q4KM` with the `K` in italic (a highlighted block in tmux); like
+  standard markdown, `_` now only marks emphasis at the edge of a word.
+- **Math reads as text.** `$\approx 5\text{ GB}$`, `$\rightarrow$` and
+  `$\approx 60\%$` showed as raw LaTeX; inline and `$$` math is now shown
+  in Unicode (`≈ 5 GB`, `→`, `≈ 60%`), in tables too. Dollar amounts
+  (`$5 and $10`) are left alone.
+- **Emphasis on terminals without italic.** Where `TERM` is `screen` (tmux's
+  long-standing default), italic is drawn as reverse video; `*emphasis*`
+  is shown in a colour there instead.
+
 ## [1.10.0] — 2026-12-10
 
 Outside content is data, never instructions.

@@ -226,6 +226,52 @@ impl OllamaProvider {
             .collect())
     }
 
+    /// The model's GGUF metadata (`POST /api/show`, its `model_info`): the
+    /// same keys a GGUF file holds (`llama.block_count`, …), from which the
+    /// memory its context takes is worked out. Empty when the server sends
+    /// none.
+    pub async fn model_info(
+        &self,
+        model: &str,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, ProviderError> {
+        #[derive(Deserialize)]
+        struct Show {
+            #[serde(default)]
+            model_info: serde_json::Map<String, serde_json::Value>,
+        }
+        let show: Show = self
+            .client
+            .post(format!("{}/api/show", self.base_url))
+            .json(&json!({ "model": model }))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(show.model_info)
+    }
+
+    /// Ask the server to free `model` now (`keep_alive: 0`) instead of
+    /// holding it for its keep-alive time. Loads nothing when the model is
+    /// not loaded.
+    pub async fn unload(&self, model: &str) -> Result<(), ProviderError> {
+        self.client
+            .post(format!("{}/api/generate", self.base_url))
+            .json(&json!({ "model": model, "keep_alive": 0 }))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Whether the server runs on this machine (so its models use this
+    /// machine's memory).
+    pub fn is_on_this_machine(&self) -> bool {
+        is_this_machine(&self.base_url)
+    }
+
     /// Models currently loaded on the server (`GET /api/ps`), for the
     /// scheduler's slot and residency heuristics.
     pub async fn ps(&self) -> Result<Vec<PsModel>, ProviderError> {
@@ -521,6 +567,33 @@ pub fn is_cloud_tag(model: &str) -> bool {
     model.ends_with(":cloud") || model.ends_with("-cloud")
 }
 
+/// Whether `base_url` points at this machine: `localhost`, a loopback or
+/// unspecified address. Anything else is another machine, whose memory is
+/// not ours to guard.
+pub fn is_this_machine(base_url: &str) -> bool {
+    let rest = base_url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(base_url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "0.0.0.0"
+        || host == "::"
+        || host == "::1"
+        || host.starts_with("127.")
+}
+
 /// The wire value for Ollama's `think` field. Activation stays explicit
 /// (`Some`) — surprise `think:true` breaks non-thinking local models.
 /// Effort refines: Low forces off; the gpt-oss family takes the level as
@@ -542,6 +615,27 @@ mod tests {
     use crate::{ChatDelta, ChatRequest, Effort, GenParams, Message};
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn this_machine_is_loopback_and_localhost_only() {
+        for url in [
+            "http://localhost:11434",
+            "http://127.0.0.1:11434/",
+            "http://[::1]:11434",
+            "http://0.0.0.0:11434",
+            "localhost:11434",
+            "http://user@LOCALHOST:11434",
+        ] {
+            assert!(is_this_machine(url), "{url}");
+        }
+        for url in [
+            "http://192.168.1.20:11434",
+            "https://ollama.example.com",
+            "http://gpu-box:11434",
+        ] {
+            assert!(!is_this_machine(url), "{url}");
+        }
+    }
 
     #[test]
     fn images_ride_on_the_message() {

@@ -199,7 +199,7 @@ pub async fn run(
                 if arg.is_empty() {
                     println!("{}", catalog.listing(agent.model()));
                 } else {
-                    match setup::switch_model(&config, &main_model, catalog.pick(arg)) {
+                    match setup::switch_model(&config, &main_model, catalog.pick(arg)).await {
                         Ok(target) => {
                             agent.set_model(
                                 target.provider,
@@ -210,6 +210,23 @@ pub async fn run(
                             refresh_sub_model(&mut agent, &config, &main_model, &subagent_model);
                         }
                         Err(e) => eprintln!("\x1b[31m{e:#}\x1b[0m"),
+                    }
+                }
+                continue;
+            }
+            "/ram" => {
+                use rocinante_core::ram;
+                if arg.is_empty() {
+                    println!("{}", ram::listing(ram::profile(&config)));
+                } else {
+                    match ram::RamProfile::parse(arg) {
+                        Some(profile) => {
+                            println!("{}", ram::save(profile));
+                            config.defaults.ram_profile = Some(profile);
+                        }
+                        None => eprintln!(
+                            "unknown memory profile `{arg}` (low | medium | high | xhigh | ultra)"
+                        ),
                     }
                 }
                 continue;
@@ -856,7 +873,7 @@ async fn localmodel_command(
     } else {
         format!("{}/{arg}", lm::PROVIDER)
     };
-    match setup::switch_model(config, main_model, &name) {
+    match setup::switch_model(config, main_model, &name).await {
         Ok(target) => {
             agent.set_model(target.provider, target.model, target.display, target.params);
             println!(

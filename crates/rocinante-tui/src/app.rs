@@ -560,6 +560,38 @@ pub struct ModelPicker {
     pub title: String,
 }
 
+/// `/ram` slider overlay: the memory profiles in a row, ←→ to choose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RamSlider {
+    /// One row per profile: name, what it allows, what fits.
+    pub profiles: Vec<RamChoice>,
+    pub selected: usize,
+    /// The profile in force.
+    pub current: usize,
+    /// `16 GB of memory`.
+    pub machine: String,
+    /// A switch waiting on a bigger profile: it happens after Enter.
+    pub pending: Option<PendingSwitch>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RamChoice {
+    pub profile: rocinante_core::ram::RamProfile,
+    /// `12 GB`.
+    pub limit: String,
+    /// Whether the pending model fits with this profile.
+    pub fits: Option<bool>,
+}
+
+/// A model switch held back because the model is bigger than the profile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingSwitch {
+    /// What `/model` takes.
+    pub name: String,
+    /// The sentence saying what it needs.
+    pub why: String,
+}
+
 /// `@`-file autocomplete overlay: matches for the token being typed, the
 /// highlighted row, and where the `@` sits in the input so Tab/Enter can
 /// replace `@token` in place.
@@ -610,6 +642,14 @@ pub enum Effect {
     SetMouse(bool),
     /// `/localmodel …`: the embedded llama.cpp's model folder and models.
     LocalModel(LocalModelCmd),
+    /// `/ram`: open the memory-profile slider.
+    OpenRam,
+    /// Save a memory profile (`/ram <profile>`, or Enter on the slider),
+    /// then make the switch that waited on it.
+    SetRam {
+        profile: rocinante_core::ram::RamProfile,
+        then_switch: Option<String>,
+    },
     /// `/talk …`: hands-free speech input.
     Talk(TalkCmd),
     /// `/effort low|medium|high`: set the reasoning-effort tier.
@@ -725,6 +765,8 @@ pub struct App {
     pub permission_scroll: usize,
     /// `/model` picker overlay, when open; captures the keyboard.
     pub model_picker: Option<ModelPicker>,
+    /// `/ram` slider overlay, when open; captures the keyboard.
+    pub ram_slider: Option<RamSlider>,
     /// Submitted prompts, oldest first, recalled with Up/Down.
     pub history: Vec<String>,
     /// Recall position in `history`; `None` = editing a fresh draft.
@@ -827,6 +869,7 @@ impl App {
             permissions: VecDeque::new(),
             permission_scroll: 0,
             model_picker: None,
+            ram_slider: None,
             history: Vec::new(),
             history_pos: None,
             history_draft: String::new(),
@@ -927,6 +970,35 @@ impl App {
             entries,
             current,
             title: format!(" /localmodel · {} ", dir.display()),
+        });
+        self.dirty = true;
+    }
+
+    /// Open the `/ram` slider on `current`; `pending` is a switch that
+    /// waits on a bigger profile (the slider starts on the smallest that
+    /// fits it).
+    pub fn open_ram_slider(
+        &mut self,
+        profiles: Vec<RamChoice>,
+        current: usize,
+        machine: String,
+        pending: Option<PendingSwitch>,
+    ) {
+        if profiles.is_empty() {
+            return;
+        }
+        let selected = profiles
+            .iter()
+            .position(|c| c.fits == Some(true))
+            .filter(|_| pending.is_some())
+            .unwrap_or(current)
+            .min(profiles.len() - 1);
+        self.ram_slider = Some(RamSlider {
+            profiles,
+            selected,
+            current,
+            machine,
+            pending,
         });
         self.dirty = true;
     }
@@ -1068,6 +1140,7 @@ impl App {
                 // Paste lands in the chat box, unless an overlay owns the keys.
                 if self.context_open
                     || self.model_picker.is_some()
+                    || self.ram_slider.is_some()
                     || self.permissions.front().is_some()
                 {
                     return vec![];
@@ -2221,6 +2294,42 @@ impl App {
             self.dirty = true;
             return vec![];
         }
+        // The `/ram` slider: ←→ choose, Enter saves, Esc leaves it as it was.
+        if let Some(slider) = &mut self.ram_slider {
+            let len = slider.profiles.len();
+            match k.code {
+                KeyCode::Left | KeyCode::Up => {
+                    slider.selected = slider.selected.saturating_sub(1);
+                }
+                KeyCode::Right | KeyCode::Down => {
+                    slider.selected = (slider.selected + 1).min(len - 1);
+                }
+                KeyCode::Enter => {
+                    let slider = self.ram_slider.take().expect("open");
+                    self.dirty = true;
+                    let profile = slider.profiles[slider.selected].profile;
+                    let then_switch = slider.pending.map(|p| p.name);
+                    if slider.selected == slider.current && then_switch.is_none() {
+                        return vec![];
+                    }
+                    return vec![Effect::SetRam {
+                        profile,
+                        then_switch,
+                    }];
+                }
+                KeyCode::Esc => {
+                    if let Some(p) = self.ram_slider.take().and_then(|s| s.pending) {
+                        self.push_notice(format!(
+                            "kept `{}` — `{}` was not loaded",
+                            self.model_name, p.name
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            self.dirty = true;
+            return vec![];
+        }
         // The `/model` picker overlay captures the keyboard next.
         if let Some(picker) = &mut self.model_picker {
             let len = picker.entries.len();
@@ -2312,6 +2421,26 @@ impl App {
                     && (rest.is_empty() || rest.starts_with(char::is_whitespace))
                 {
                     return self.on_thinking_command(rest.trim());
+                }
+                if let Some(rest) = text.strip_prefix("/ram")
+                    && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                {
+                    let arg = rest.trim();
+                    if arg.is_empty() {
+                        return vec![Effect::OpenRam];
+                    }
+                    return match rocinante_core::ram::RamProfile::parse(arg) {
+                        Some(profile) => vec![Effect::SetRam {
+                            profile,
+                            then_switch: None,
+                        }],
+                        None => {
+                            self.cells.push(Cell::Error(format!(
+                                "unknown memory profile `{arg}` (low | medium | high | xhigh | ultra)"
+                            )));
+                            vec![]
+                        }
+                    };
                 }
                 if let Some(rest) = text.strip_prefix("/mouse")
                     && (rest.is_empty() || rest.starts_with(char::is_whitespace))
@@ -2846,6 +2975,7 @@ impl App {
         let arrow = if up { KeyCode::Up } else { KeyCode::Down };
         let overlay = self.context_open
             || self.model_picker.is_some()
+            || self.ram_slider.is_some()
             || !self.permissions.is_empty()
             || self.file_completer.is_some();
         if overlay || !self.interacted {
@@ -3375,6 +3505,84 @@ mod tests {
         a.open_model_picker(model_entries(&["alpha"]), Some(0));
         let effects = a.update(key(KeyCode::Enter));
         assert_eq!(effects, vec![]);
+    }
+
+    fn ram_choices(fits: [Option<bool>; 5]) -> Vec<RamChoice> {
+        rocinante_core::ram::RamProfile::ALL
+            .into_iter()
+            .zip(fits)
+            .map(|(profile, fits)| RamChoice {
+                profile,
+                limit: format!("{} GB", profile.gib()),
+                fits,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ram_slider_moves_with_arrows_and_saves_on_enter() {
+        use rocinante_core::ram::RamProfile;
+        let mut a = app();
+        assert_eq!(submit(&mut a, "/ram"), vec![Effect::OpenRam]);
+        assert_eq!(
+            submit(&mut a, "/ram xHigh"),
+            vec![Effect::SetRam {
+                profile: RamProfile::Xhigh,
+                then_switch: None
+            }]
+        );
+        assert_eq!(submit(&mut a, "/ram huge"), vec![]);
+        a.open_ram_slider(ram_choices([None; 5]), 2, "16 GB of memory".into(), None);
+        type_str(&mut a, "abc");
+        assert!(a.input.is_empty(), "the slider owns the keys");
+        a.update(key(KeyCode::Right));
+        a.update(key(KeyCode::Right));
+        a.update(key(KeyCode::Right)); // stops at Ultra
+        assert_eq!(a.ram_slider.as_ref().unwrap().selected, 4);
+        a.update(key(KeyCode::Left));
+        let effects = a.update(key(KeyCode::Enter));
+        assert_eq!(
+            effects,
+            vec![Effect::SetRam {
+                profile: RamProfile::Xhigh,
+                then_switch: None
+            }]
+        );
+        assert!(a.ram_slider.is_none());
+        // Enter on the current profile with nothing waiting changes nothing.
+        a.open_ram_slider(ram_choices([None; 5]), 2, String::new(), None);
+        assert_eq!(a.update(key(KeyCode::Enter)), vec![]);
+    }
+
+    #[test]
+    fn a_switch_waiting_on_the_slider_starts_where_the_model_fits() {
+        use rocinante_core::ram::RamProfile;
+        let mut a = app();
+        let pending = PendingSwitch {
+            name: "local/Phi-4".into(),
+            why: "Phi-4 needs about 18.9 GB".into(),
+        };
+        let fits = [
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(true),
+            Some(true),
+        ];
+        a.open_ram_slider(ram_choices(fits), 2, String::new(), Some(pending.clone()));
+        assert_eq!(a.ram_slider.as_ref().unwrap().selected, 3);
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            vec![Effect::SetRam {
+                profile: RamProfile::Xhigh,
+                then_switch: Some("local/Phi-4".into())
+            }]
+        );
+        // Esc keeps the model and the profile, and says so.
+        a.open_ram_slider(ram_choices(fits), 2, String::new(), Some(pending));
+        assert_eq!(a.update(key(KeyCode::Esc)), vec![]);
+        assert!(a.ram_slider.is_none());
+        assert!(matches!(a.cells.last(), Some(Cell::Notice(n)) if n.contains("was not loaded")));
     }
 
     #[test]

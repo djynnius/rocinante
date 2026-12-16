@@ -3,8 +3,10 @@
 //! I/O, so every rule is unit-testable.
 //!
 //! Supported: fenced code blocks, ATX headers, `-`/`*`/`N.` lists, blockquotes,
-//! and inline **bold**, *italic*, `code`, and `[link](url)`. Unmatched or
+//! and inline **bold**, *italic*, `code`, `[link](url)` and `$math$` (LaTeX
+//! turned into Unicode: `$\approx 5\text{ GB}$` → `≈ 5 GB`). Unmatched or
 //! half-typed markers render literally, so streaming partial output is fine.
+//! Underscores inside a word (`Q4_K_M`, `snake_case`) are never emphasis.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -17,6 +19,29 @@ const CODE: Color = Color::Rgb(0x35, 0xA7, 0xFF);
 const BOLD: Color = Color::Rgb(0xFF, 0x59, 0x64);
 /// Link label color.
 const LINK: Color = Color::Rgb(0x00, 0xB4, 0xD8);
+/// Emphasis color where the terminal can't draw italic.
+const EMPHASIS: Color = Color::Rgb(0xE6, 0xDB, 0x74);
+
+/// Whether the terminal draws italic. `screen` and its variants (tmux's
+/// long-standing default `TERM`) have no italic and show it as reverse
+/// video, which reads as a highlighted block, not emphasis.
+fn italic_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| italic_ok_for(std::env::var("TERM").ok().as_deref()))
+}
+
+fn italic_ok_for(term: Option<&str>) -> bool {
+    !term.is_some_and(|t| t == "screen" || t.starts_with("screen-") || t.starts_with("screen."))
+}
+
+/// `*x*` / `_x_`: italic, or a colour where italic would show as a block.
+fn emphasis(base: Style) -> Style {
+    if italic_supported() {
+        base.add_modifier(Modifier::ITALIC)
+    } else {
+        base.fg(EMPHASIS)
+    }
+}
 
 /// Render `text` to styled lines wrapped to `width`. `base` styles unstyled
 /// runs (default for assistant text, dim for notices). Empty input → no lines.
@@ -456,8 +481,30 @@ fn inline(text: &str, base: Style) -> Vec<(char, Style)> {
             continue;
         }
 
+        // Math `$…$` / `$$…$$` holding a LaTeX command: shown as Unicode.
+        // A `$` with no backslash before the next one (`$5 and $10`) is money.
+        if c == '$'
+            && let Some((end, math)) = find_math(&chars, i)
+        {
+            out.extend(latex_to_unicode(&math).chars().map(|ch| (ch, base)));
+            i = end;
+            continue;
+        }
+
+        // `_` emphasis only opens before a word and after a non-word char:
+        // `Q4_K_M` and `snake_case` stay as typed.
+        let opens_here = c == '*' || (c == '_' && !(i > 0 && is_word(chars[i - 1])));
+        if c == '_' && !opens_here {
+            // The whole run is literal (`x__y`), not just its first `_`.
+            while chars.get(i) == Some(&'_') {
+                out.push(('_', base));
+                i += 1;
+            }
+            continue;
+        }
+
         // Bold `**x**` / `__x__` (match doubles before singles).
-        if (c == '*' || c == '_')
+        if opens_here
             && i + 2 < chars.len()
             && chars[i + 1] == c
             && chars[i + 2] != ' '
@@ -471,13 +518,13 @@ fn inline(text: &str, base: Style) -> Vec<(char, Style)> {
         }
 
         // Italic `*x*` / `_x_`.
-        if (c == '*' || c == '_')
+        if opens_here
             && i + 1 < chars.len()
             && chars[i + 1] != ' '
             && let Some(close) = find_single(&chars, i + 1, c)
             && close > i + 1
         {
-            let style = base.add_modifier(Modifier::ITALIC);
+            let style = emphasis(base);
             out.extend(chars[i + 1..close].iter().map(|&ch| (ch, style)));
             i = close + 1;
             continue;
@@ -515,12 +562,325 @@ fn find_char(chars: &[char], from: usize, target: char) -> Option<usize> {
 
 /// First index `j >= from` of two consecutive `marker` chars.
 fn find_double(chars: &[char], from: usize, marker: char) -> Option<usize> {
-    (from..chars.len().saturating_sub(1)).find(|&j| chars[j] == marker && chars[j + 1] == marker)
+    (from..chars.len().saturating_sub(1))
+        .find(|&j| chars[j] == marker && chars[j + 1] == marker && closes(chars, j, 2, marker))
 }
 
 /// First index `j >= from` of a single `marker`, but not one that opens a `**`.
 fn find_single(chars: &[char], from: usize, marker: char) -> Option<usize> {
-    (from..chars.len()).find(|&j| chars[j] == marker)
+    (from..chars.len()).find(|&j| chars[j] == marker && closes(chars, j, 1, marker))
+}
+
+/// A `_` run closes only at the end of a word (not followed by a letter or
+/// digit); `*` closes anywhere.
+fn closes(chars: &[char], at: usize, len: usize, marker: char) -> bool {
+    marker != '_' || !chars.get(at + len).is_some_and(|&c| is_word(c))
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric()
+}
+
+/// `$…$` or `$$…$$` at `i` whose body holds a LaTeX command: (index past the
+/// closing dollars, body).
+fn find_math(chars: &[char], i: usize) -> Option<(usize, String)> {
+    let fence = if chars.get(i + 1) == Some(&'$') { 2 } else { 1 };
+    let start = i + fence;
+    if chars.get(start).is_none_or(|c| c.is_whitespace()) {
+        return None;
+    }
+    let close = (start..chars.len()).find(|&j| {
+        chars[j] == '$' && chars[j - 1] != '\\' && (fence == 1 || chars.get(j + 1) == Some(&'$'))
+    })?;
+    let body: String = chars[start..close].iter().collect();
+    if close == start || !body.contains('\\') || body.ends_with(char::is_whitespace) {
+        return None;
+    }
+    Some((close + fence, body))
+}
+
+/// LaTeX as plain Unicode, for the forms models write in prose: `\approx`,
+/// arrows, comparisons, Greek, `\text{…}`, `\frac{a}{b}`, `^2`, `\%`.
+/// Unknown commands lose their backslash.
+pub fn latex_to_unicode(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\\' => {
+                let Some(&next) = chars.get(i + 1) else {
+                    i += 1;
+                    continue;
+                };
+                if !next.is_ascii_alphabetic() {
+                    // `\%`, `\$`, `\{`, `\,` (thin space), `\ ` (space).
+                    match next {
+                        ',' | ';' | ':' | ' ' | '!' => {
+                            if next != '!' {
+                                out.push(' ');
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let name: String = chars[i + 1..j].iter().collect();
+                i = j;
+                match name.as_str() {
+                    "text" | "mathrm" | "textbf" | "mathbf" | "textit" | "mathit"
+                    | "operatorname" | "mbox" | "texttt" | "boldsymbol" => {
+                        if let Some((arg, end)) = group(&chars, i) {
+                            out.push_str(&latex_to_unicode(&arg));
+                            i = end;
+                        }
+                    }
+                    "frac" | "dfrac" | "tfrac" => {
+                        if let Some((num, end)) = group(&chars, i)
+                            && let Some((den, end)) = group(&chars, end)
+                        {
+                            let wrap = |s: String| {
+                                if s.chars().count() > 1
+                                    && s.contains(|c: char| !c.is_alphanumeric())
+                                {
+                                    format!("({s})")
+                                } else {
+                                    s
+                                }
+                            };
+                            out.push_str(&wrap(latex_to_unicode(&num)));
+                            out.push('/');
+                            out.push_str(&wrap(latex_to_unicode(&den)));
+                            i = end;
+                        }
+                    }
+                    "sqrt" => {
+                        out.push('√');
+                        if let Some((arg, end)) = group(&chars, i) {
+                            let arg = latex_to_unicode(&arg);
+                            if arg.chars().count() > 1 {
+                                out.push_str(&format!("({arg})"));
+                            } else {
+                                out.push_str(&arg);
+                            }
+                            i = end;
+                        }
+                    }
+                    "left" | "right" | "big" | "Big" | "displaystyle" | "quad" | "qquad" => {
+                        if name.ends_with("quad") {
+                            out.push(' ');
+                        }
+                    }
+                    other => match symbol(other) {
+                        Some(sym) => out.push_str(sym),
+                        None => out.push_str(other),
+                    },
+                }
+            }
+            '^' | '_' => {
+                let (arg, end) = match group(&chars, i + 1) {
+                    Some(g) => g,
+                    None => match chars.get(i + 1) {
+                        Some(&ch) => (ch.to_string(), i + 2),
+                        None => {
+                            out.push(c);
+                            i += 1;
+                            continue;
+                        }
+                    },
+                };
+                let arg = latex_to_unicode(&arg);
+                let mapped: Option<String> = arg
+                    .chars()
+                    .map(|ch| {
+                        if c == '^' {
+                            superscript(ch)
+                        } else {
+                            subscript(ch)
+                        }
+                    })
+                    .collect();
+                match mapped {
+                    Some(m) => out.push_str(&m),
+                    None => {
+                        out.push(c);
+                        out.push_str(&arg);
+                    }
+                }
+                i = end;
+            }
+            '{' | '}' => i += 1,
+            '~' => {
+                out.push(' ');
+                i += 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `{…}` starting at `i` (after optional spaces): (contents, index past `}`).
+fn group(chars: &[char], mut i: usize) -> Option<(String, usize)> {
+    while chars.get(i) == Some(&' ') {
+        i += 1;
+    }
+    if chars.get(i) != Some(&'{') {
+        return None;
+    }
+    let mut depth = 0;
+    for j in i..chars.len() {
+        match chars[j] {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((chars[i + 1..j].iter().collect(), j + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn symbol(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "approx" => "≈",
+        "sim" => "~",
+        "simeq" => "≃",
+        "equiv" => "≡",
+        "ne" | "neq" => "≠",
+        "le" | "leq" => "≤",
+        "ge" | "geq" => "≥",
+        "ll" => "≪",
+        "gg" => "≫",
+        "pm" => "±",
+        "mp" => "∓",
+        "times" => "×",
+        "cdot" => "·",
+        "div" => "÷",
+        "ast" => "∗",
+        "infty" => "∞",
+        "propto" => "∝",
+        "partial" => "∂",
+        "nabla" => "∇",
+        "sum" => "∑",
+        "prod" => "∏",
+        "int" => "∫",
+        "in" => "∈",
+        "notin" => "∉",
+        "subset" => "⊂",
+        "subseteq" => "⊆",
+        "cup" => "∪",
+        "cap" => "∩",
+        "emptyset" | "varnothing" => "∅",
+        "forall" => "∀",
+        "exists" => "∃",
+        "neg" | "lnot" => "¬",
+        "land" | "wedge" => "∧",
+        "lor" | "vee" => "∨",
+        "to" | "rightarrow" => "→",
+        "leftarrow" | "gets" => "←",
+        "leftrightarrow" => "↔",
+        "Rightarrow" | "implies" => "⇒",
+        "Leftarrow" => "⇐",
+        "Leftrightarrow" | "iff" => "⇔",
+        "longrightarrow" => "⟶",
+        "mapsto" => "↦",
+        "uparrow" => "↑",
+        "downarrow" => "↓",
+        "ldots" | "dots" | "cdots" => "…",
+        "circ" | "degree" => "°",
+        "checkmark" => "✓",
+        "star" => "⋆",
+        "prime" => "′",
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" | "varepsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" => "θ",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "pi" => "π",
+        "rho" => "ρ",
+        "sigma" => "σ",
+        "tau" => "τ",
+        "phi" | "varphi" => "φ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
+        "Gamma" => "Γ",
+        "Delta" => "Δ",
+        "Theta" => "Θ",
+        "Lambda" => "Λ",
+        "Pi" => "Π",
+        "Sigma" => "Σ",
+        "Phi" => "Φ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
+        _ => return None,
+    })
+}
+
+fn superscript(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '⁰',
+        '1' => '¹',
+        '2' => '²',
+        '3' => '³',
+        '4' => '⁴',
+        '5' => '⁵',
+        '6' => '⁶',
+        '7' => '⁷',
+        '8' => '⁸',
+        '9' => '⁹',
+        '+' => '⁺',
+        '-' | '−' => '⁻',
+        '=' => '⁼',
+        '(' => '⁽',
+        ')' => '⁾',
+        'n' => 'ⁿ',
+        'i' => 'ⁱ',
+        '°' => '°',
+        _ => return None,
+    })
+}
+
+fn subscript(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '₀',
+        '1' => '₁',
+        '2' => '₂',
+        '3' => '₃',
+        '4' => '₄',
+        '5' => '₅',
+        '6' => '₆',
+        '7' => '₇',
+        '8' => '₈',
+        '9' => '₉',
+        '+' => '₊',
+        '-' | '−' => '₋',
+        '=' => '₌',
+        '(' => '₍',
+        ')' => '₎',
+        _ => return None,
+    })
 }
 
 /// `[label](url)` starting at `i` → `(index of ']', index of ')')`.
@@ -682,9 +1042,79 @@ mod tests {
     }
 
     #[test]
+    fn underscores_inside_words_are_literal() {
+        for text in [
+            "a 4-bit (Q4_K_M) model",
+            "use snake_case_names here",
+            "x__y__z",
+        ] {
+            let lines = render(text, 80, Style::new());
+            assert_eq!(text_of(&lines), vec![text.to_string()], "{text}");
+            assert!(spans(&lines).iter().all(|(_, _, m)| m.is_empty()), "{text}");
+        }
+        // At word edges it is still emphasis; `*` works inside words.
+        assert_eq!(
+            text_of(&render("an _odd_ one", 80, Style::new())),
+            vec!["an odd one"]
+        );
+        assert_eq!(
+            text_of(&render("__bold__ x", 80, Style::new())),
+            vec!["bold x"]
+        );
+        assert_eq!(
+            text_of(&render("un*frigging*believable", 80, Style::new())),
+            vec!["unfriggingbelievable"]
+        );
+    }
+
+    #[test]
+    fn latex_math_reads_as_unicode() {
+        let t = |s: &str| text_of(&render(s, 120, Style::new())).join("\n");
+        assert_eq!(
+            t(r"Q4_K_M 8B: $\approx 5\text{ GB}$ RAM"),
+            "Q4_K_M 8B: ≈ 5 GB RAM"
+        );
+        assert_eq!(t(r"2-bit $\rightarrow$ 4-bit"), "2-bit → 4-bit");
+        assert_eq!(t(r"quality $\approx 99.9\%$"), "quality ≈ 99.9%");
+        assert_eq!(t(r"$100\%$ of it"), "100% of it");
+        assert_eq!(t(r"$$E = mc^2 \times \frac{1}{2}$$"), "E = mc² × 1/2");
+        assert_eq!(t(r"$\sqrt{x^2 + 1} \le \alpha_1$"), "√(x² + 1) ≤ α₁");
+        // Money is not math: no backslash, or a space after the opening $.
+        assert_eq!(t("costs $5 and $10"), "costs $5 and $10");
+        assert_eq!(t(r"$ \approx$ stays"), r"$ \approx$ stays");
+        // Half-streamed math waits for its closing $.
+        assert_eq!(t(r"about $\approx 5"), r"about $\approx 5");
+    }
+
+    #[test]
+    fn math_in_a_table_cell_is_converted() {
+        let t = text_of(&render(
+            "| Quant | Quality |\n|---|---|\n| Q2 | $\\approx 60\\%$ |",
+            80,
+            Style::new(),
+        ));
+        assert!(t.iter().any(|l| l.contains("≈ 60%")), "{t:?}");
+        assert!(t.iter().all(|l| !l.contains('$')), "{t:?}");
+    }
+
+    #[test]
+    fn italic_falls_back_to_colour_on_screen_terminals() {
+        assert!(!italic_ok_for(Some("screen-256color")));
+        assert!(!italic_ok_for(Some("screen")));
+        assert!(italic_ok_for(Some("tmux-256color")));
+        assert!(italic_ok_for(Some("xterm-256color")));
+        assert!(italic_ok_for(None));
+    }
+
+    #[test]
     fn italic_is_italic_modifier() {
         let s = spans(&render("*hi*", 80, Style::new()));
-        assert_eq!(s, vec![("hi".into(), None, Modifier::ITALIC)]);
+        let expected = if italic_supported() {
+            ("hi".into(), None, Modifier::ITALIC)
+        } else {
+            ("hi".into(), Some(EMPHASIS), Modifier::empty())
+        };
+        assert_eq!(s, vec![expected]);
     }
 
     #[test]

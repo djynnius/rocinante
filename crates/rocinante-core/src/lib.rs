@@ -20,6 +20,7 @@ pub mod outside;
 pub mod permissions;
 pub mod prompt;
 pub mod provider_factory;
+pub mod ram;
 pub mod scheduler;
 pub mod scrutiny;
 pub mod selfupdate;

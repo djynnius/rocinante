@@ -80,14 +80,39 @@ pub struct FrontendSetup {
 
 /// Resolve a `/model` argument and keep the shared gate model in sync.
 /// The caller applies the returned target with `Agent::set_model`.
-pub fn switch_model(
+pub async fn switch_model(
     config: &Config,
     main_model: &Arc<std::sync::Mutex<String>>,
     name: &str,
 ) -> anyhow::Result<provider_factory::SwitchTarget> {
-    let target = provider_factory::resolve_switch(config, name)
+    let mut target = provider_factory::resolve_switch(config, name)
         .with_context(|| format!("cannot switch to `{name}`"))?;
-    *main_model.lock().unwrap() = target.name.clone();
+    // A local model's context is fitted to memory; one too big even with a
+    // small context is not loaded.
+    let sized = rocinante_core::ram::size_context(
+        config,
+        target.provider.id(),
+        &target.model,
+        target.requested_ctx,
+    )
+    .await;
+    if let Some(why) = sized.fit.too_big_message(&target.display) {
+        anyhow::bail!("{why}. /ram <profile> changes the memory profile");
+    }
+    target.params.num_ctx = Some(sized.num_ctx);
+    if let Some(note) = &sized.note {
+        println!("\x1b[90m{note}\x1b[0m");
+    }
+    let previous = std::mem::replace(&mut *main_model.lock().unwrap(), target.name.clone());
+    // Free the previous model's memory now, not when its keep-alive runs out.
+    let (config, provider, model) = (
+        config.clone(),
+        target.provider.id().to_string(),
+        target.model.clone(),
+    );
+    tokio::spawn(async move {
+        rocinante_core::ram::free_previous(&config, &previous, &provider, &model).await;
+    });
     // Remember the picked name (not the wire tag) so an alias — and its
     // num_ctx etc. — survives the next launch.
     rocinante_core::state::save_last_model(name);
@@ -125,6 +150,27 @@ pub async fn build(
     let model = resolved.model.clone();
     // Work-interface name: the alias when the choice was a [models] key.
     let display_model = provider_factory::display_name(config, &alias, &model);
+    // Memory: the profile is picked on first launch, and the main model's
+    // context is fitted to it before anything builds its parameters (they
+    // read the fitted size). One too big even with a small context is named
+    // now, before its first reply fails.
+    let mut memory_notices = Vec::new();
+    if let Some(line) = rocinante_core::ram::first_pick(config) {
+        memory_notices.push(line);
+    }
+    let sized = rocinante_core::ram::size_context(
+        config,
+        &model.provider,
+        &model.model,
+        provider_factory::requested_ctx(config, &model),
+    )
+    .await;
+    memory_notices.extend(sized.note.clone());
+    if let Some(msg) = sized.fit.too_big_message(&display_model) {
+        memory_notices.push(format!(
+            "⚠ {msg}. /ram changes the memory profile; /model or /localmodel picks another model"
+        ));
+    }
     let catalog = Arc::new(provider_factory::catalog(config).await);
     // The resolvable name, not the wire tag: agents that pin no model
     // resolve it to run on the main model.
@@ -430,6 +476,7 @@ pub async fn build(
     if let Some(hint) = cloud_429_hint(config, &main_ref) {
         notices.push(hint);
     }
+    notices.extend(memory_notices);
     let resume = match resumed {
         None => None,
         Some((session_id, messages)) => {

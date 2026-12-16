@@ -295,6 +295,16 @@ pub fn save_model_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Set `[defaults] ram_profile` in the user config.
+pub fn save_ram_profile(profile: crate::ram::RamProfile) -> Result<PathBuf, String> {
+    let path = user_config_path().ok_or("no home directory")?;
+    edit_config(&path, |doc| {
+        let defaults = table(doc, "defaults");
+        defaults["ram_profile"] = toml_edit::value(profile.key());
+    })?;
+    Ok(path)
+}
+
 /// Add or replace `[models.<alias>]` pointing at a local model file.
 pub fn save_alias(alias: &str, file: &Path) -> Result<PathBuf, String> {
     if alias.is_empty()

@@ -54,6 +54,11 @@ Full documentation: **[djynnius.github.io/rocinante](https://djynnius.github.io/
   time), `/localmodel /path/to/model.gguf` uses any file, and local models
   take aliases like any other. Tool calls use llama.cpp's own per-model
   template and parser, and the KV cache carries over between turns
+- **Memory profiles**: a local model gets the largest context that fits a
+  profile from Low (2 GB) to Ultra (32 GB+), picked from your machine on
+  first launch, so a big `num_ctx` means "as much as fits" instead of
+  running out of memory mid-reply. A model too big even with a small context
+  opens the `/ram` slider; switching models frees the old one's memory
 - **Talk to it**: `/talk` listens hands-free — say “Roci”, speak, pause,
   and what you said is sent as your message — and reads replies aloud in
   your pick of four voices (`/talk voices`), or any ElevenLabs voice
@@ -359,7 +364,7 @@ what the model wants to do, not what happens without you seeing it.
 [defaults]
 # model = "qwen3:8b"    # start here when no model is remembered (optional)
 mode = "normal"         # normal | auto | plan
-num_ctx = 32768         # context window budget (VRAM is the real ceiling)
+num_ctx = 131072        # most context wanted; local models get what fits in memory
 keep_alive = "10m"
 
 [providers.ollama]

@@ -430,6 +430,23 @@ impl Tool for TaskTool {
                 return ToolOutput::error(format!("cannot start agent `{}`: {e}", args.agent));
             }
         };
+        // Fit a local model's context to memory (the main model's own is
+        // already fitted); one too big even with a small context is refused.
+        let sized = crate::ram::size_context(
+            &self.config,
+            &resolved.model.provider,
+            &resolved.model.model,
+            provider_factory::requested_ctx(&self.config, &resolved.model),
+        )
+        .await;
+        let shown =
+            provider_factory::display_name(&self.config, &resolved.model.model, &resolved.model);
+        if let Some(why) = sized.fit.too_big_message(&shown) {
+            return ToolOutput::error(format!(
+                "cannot start agent `{}`: {why}. Delegate this to a cloud model or a smaller local one.",
+                args.agent
+            ));
+        }
         let mut params =
             provider_factory::gen_params(&self.config, &resolved.model, resolved.is_local);
         // Residency gate: a local model other than the main one waits for

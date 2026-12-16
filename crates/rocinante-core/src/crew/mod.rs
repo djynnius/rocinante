@@ -274,6 +274,7 @@ impl CrewManager {
         tag: String,
         cancel: CancellationToken,
     ) -> Result<String, String> {
+        self.size_member(name, model_override).await?;
         let thread = Uuid::new_v4();
         self.events.send(AgentEvent::Crew(CrewEvent::Message {
             from: Addr::Main,
@@ -299,6 +300,38 @@ impl CrewManager {
         tokio::select! {
             r = rx => r.unwrap_or_else(|_| Err("subagent stopped".into())),
             () = cancel.cancelled() => Err("subagent cancelled".into()),
+        }
+    }
+
+    /// Fit the member's model's context to memory before it runs (see
+    /// `ram::size_context`); a local model too big even with a small
+    /// context is refused with the reason.
+    async fn size_member(&self, name: &str, model_override: Option<&str>) -> Result<(), String> {
+        let Some(profile) = self.config.agents.get(name).cloned() else {
+            return Ok(()); // ensure_member names the problem
+        };
+        let pinned = self.pinned_model.lock().unwrap().clone();
+        let main = self.main_model.lock().unwrap().clone();
+        let Ok(resolved) = resolve_subagent_model(
+            &self.config,
+            pinned.as_deref(),
+            model_override,
+            profile.pinned_model(&self.config).unwrap_or(&main),
+        ) else {
+            return Ok(());
+        };
+        let sized = crate::ram::size_context(
+            &self.config,
+            &resolved.model.provider,
+            &resolved.model.model,
+            provider_factory::requested_ctx(&self.config, &resolved.model),
+        )
+        .await;
+        let shown =
+            provider_factory::display_name(&self.config, &resolved.model.model, &resolved.model);
+        match sized.fit.too_big_message(&shown) {
+            Some(why) => Err(format!("cannot start agent `{name}`: {why}")),
+            None => Ok(()),
         }
     }
 
