@@ -4,6 +4,19 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.10.3] — 2026-12-16
+
+1.10.2 for Linux, and a crew fix for Windows.
+
+### Fixed
+- **Linux builds.** 1.10.2's echo cancellation resamples what the speakers
+  play, and the resampler wasn't compiled on Linux, so 1.10.2 shipped for
+  macOS and Windows only. Everything in 1.10.2 is in this release.
+- **A crew message queued while a member works** waited on a memory check
+  against the configured Ollama before joining the queue (about 2 s on
+  Windows when Ollama isn't running), so stopping the member could miss
+  it. A crew running on a stand-in provider (tests) skips the check.
+
 ## [1.10.2] — 2026-12-16
 
 The wake word interrupts a reply read aloud through the computer's own

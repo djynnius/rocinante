@@ -307,6 +307,10 @@ impl CrewManager {
     /// `ram::size_context`); a local model too big even with a small
     /// context is refused with the reason.
     async fn size_member(&self, name: &str, model_override: Option<&str>) -> Result<(), String> {
+        // A stand-in provider (tests) doesn't run on the configured one.
+        if self.provider_override.is_some() {
+            return Ok(());
+        }
         let Some(profile) = self.config.agents.get(name).cloned() else {
             return Ok(()); // ensure_member names the problem
         };

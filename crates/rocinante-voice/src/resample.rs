@@ -92,6 +92,7 @@ fn blackman(t: f64) -> f64 {
 }
 
 /// Average interleaved frames down to one channel.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn downmix(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
     if channels <= 1 {
         out.extend_from_slice(interleaved);

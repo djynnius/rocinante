@@ -22,8 +22,8 @@ mod filter;
 mod listener;
 pub mod models;
 mod playback;
-// Linux gets 16 kHz from the sound server and hands it 24 kHz directly.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+// Linux records at 16 kHz and plays at the voice's rate directly; it
+// resamples only what is played, for the echo canceller.
 mod resample;
 mod speak;
 pub mod speech_text;
