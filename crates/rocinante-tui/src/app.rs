@@ -230,6 +230,7 @@ fn activity(name: &str, summary: &str) -> String {
         "browser" => "looking at the page".into(),
         "web_fetch" | "web_search" | "fetch" | "websearch" => "reading up on the web".into(),
         "task" => "waiting on a crew member".into(),
+        "decide" => "waiting on fred's decisions".into(),
         _ => format!("using the {} tool", name.replace('_', " ")),
     }
 }
@@ -1800,8 +1801,9 @@ impl App {
                 self.waiting_slot = false;
                 // Thinking that led up to this tool call has served its purpose.
                 self.drop_live_thinking();
-                // A top-level `task` spawn: one running subagent instance.
-                if name == "task"
+                // A top-level `task` spawn (or `decide`, which runs fred
+                // through it): one running subagent instance.
+                if (name == "task" || name == "decide")
                     && let Some(agent) = agent_from_summary(&summary)
                 {
                     self.running_agents.insert(call_id.clone(), agent);
@@ -3116,7 +3118,9 @@ pub fn member_status_text(entry: &RosterEntry) -> String {
 
 /// Extract the agent name from a task tool's summary, `task[<agent>]: …`.
 fn agent_from_summary(summary: &str) -> Option<String> {
-    let rest = summary.strip_prefix("task[")?;
+    let rest = summary
+        .strip_prefix("task[")
+        .or_else(|| summary.strip_prefix("decide["))?;
     let end = rest.find(']')?;
     Some(rest[..end].to_string())
 }

@@ -4,6 +4,41 @@ All notable changes to Rocinante are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Decisions, made by `fred`.** Ask Rocinante to decide something and the
+  new built-in `decisions` skill sends every question to `fred`, a new crew
+  member who only decides, through the new `decide` tool. One request can
+  mix multiple choice, pick-several, true/false, yes/no, number and
+  short-answer questions. Each answer is checked against what its question
+  asked for; one that doesn't fit is asked again once, then reported as no
+  decision instead of a guess. The result names the model and gives fred's
+  reason for each answer.
+- **Native decision models, in-process.** A decision GGUF (Julia-1, kev,
+  and the rest of the openjev, lev, kev, nimble, laya and clef families)
+  runs inside Rocinante on its embedded llama.cpp, with nothing to install.
+  It answers choice, score and yes/no questions in one forward pass each,
+  with its odds, using llama-server's own System One code: the answers
+  are the same as `llama-server`'s. Picked as a chat model, such a GGUF
+  says it is a decision model.
+- **System One decision APIs.** A new `type = "systemone"` provider reaches
+  TypeSafe's hosted jev (switched on by `TYPESAFE_API_KEY` as the
+  `typesafe` provider), a self-hosted OpenJev, or any llama-server running
+  a decision model. Busy answers (429, 503, 529) are retried with backoff.
+- **`score` questions**: one level of a scale, the levels lowest first.
+  On a decision model, `multi` is asked as one yes/no per option, and a
+  `number` with a small whole range as a score. Answers it can't give
+  (free text, any number) come back as no decision, with a pointer to a
+  chat model.
+- **`[decisions] model`** chooses the model that decides: a decision GGUF
+  (`local/Julia-1-BF16`), a System One model (`typesafe/jev-latest`), or
+  any chat model, which fred runs on. Unset, fred uses the session's model.
+  A model named in a request ("decide these with jev") overrides it for
+  that request.
+- **`[decisions] batch_size`** (default 16): questions per payload to the
+  decision model. Bigger sets are split across payloads.
+
 ## [1.10.3] — 2026-12-16
 
 1.10.2 for Linux, and a crew fix for Windows.

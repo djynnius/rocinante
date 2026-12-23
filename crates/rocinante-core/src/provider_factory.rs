@@ -115,6 +115,13 @@ pub fn resolve(config: &Config, alias: &str) -> Result<ResolvedModel, FactoryErr
             ),
             false,
         ),
+        ProviderConfig::Systemone { .. } => {
+            return Err(FactoryError::Setup(format!(
+                "`{}` is a decision API (System One): it answers decisions, not chat. Use it \
+                 for decisions (`[decisions] model = \"{alias}\"`), and pick a chat model here",
+                model.provider
+            )));
+        }
         // `is_local` means "an Ollama runner" to the scheduler; the embedded
         // llama.cpp has its own single-request lane instead.
         ProviderConfig::Llamacpp {
@@ -428,12 +435,16 @@ fn parse_billions(s: &str) -> Option<f64> {
 }
 
 pub async fn catalog(config: &Config) -> ModelCatalog {
-    // Aliases on a provider that is off for a missing key aren't offered.
+    // Aliases on a provider that is off for a missing key aren't offered,
+    // nor those on a decision API (they can't chat).
     let usable = || {
-        config
-            .models
-            .iter()
-            .filter(|(_, m)| !config.keyless_providers.contains_key(&m.provider))
+        config.models.iter().filter(|(_, m)| {
+            !config.keyless_providers.contains_key(&m.provider)
+                && !matches!(
+                    config.providers.get(&m.provider),
+                    Some(ProviderConfig::Systemone { .. })
+                )
+        })
     };
     let mut entries: Vec<String> = usable().map(|(alias, _)| alias.clone()).collect();
     let mut info: Vec<ModelInfo> = usable()

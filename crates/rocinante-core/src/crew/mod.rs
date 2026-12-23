@@ -155,6 +155,31 @@ impl CrewManager {
         })
     }
 
+    /// A crew whose members all run on `provider`, for tests elsewhere in
+    /// the crate (the `decide` tool's).
+    #[cfg(test)]
+    pub(crate) fn on_provider(
+        config: Arc<Config>,
+        provider: Arc<dyn rocinante_providers::Provider>,
+    ) -> Arc<Self> {
+        let (events, _) = broadcast::channel(1024);
+        Arc::new(Self {
+            config,
+            permissions: Arc::new(PermissionEngine::from_config(&Default::default())),
+            scheduler: None,
+            router: Arc::new(ReplyRouter::default()),
+            events: EventSender::new(events),
+            cwd: std::env::temp_dir(),
+            max_idle: Duration::from_secs(3600),
+            pinned_model: Arc::new(std::sync::Mutex::new(None)),
+            main_model: Arc::new(std::sync::Mutex::new("mock".into())),
+            write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            members: Mutex::new(HashMap::new()),
+            main_reports: Arc::new(Mutex::new(Vec::new())),
+            provider_override: Some(provider),
+        })
+    }
+
     /// The worktree write gate, shared with the ephemeral `task` path.
     pub fn write_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.write_gate)

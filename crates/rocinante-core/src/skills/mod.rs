@@ -484,6 +484,7 @@ pub fn builtin_skills() -> Vec<Skill> {
         include_str!("builtin/pdf.md"),
         include_str!("builtin/rocinante-config.md"),
         include_str!("builtin/rocinante-help.md"),
+        include_str!("builtin/decisions.md"),
         include_str!("builtin/github-cli.md"),
         include_str!("builtin/threejs.md"),
     ];
@@ -969,7 +970,7 @@ mod tests {
     #[test]
     fn all_builtin_skills_parse() {
         let skills = builtin_skills();
-        assert_eq!(skills.len(), 51, "expected 42 embedded + 9 vendored skills");
+        assert_eq!(skills.len(), 52, "expected 43 embedded + 9 vendored skills");
         for s in &skills {
             assert!(!s.name.is_empty());
             assert!(!s.description.is_empty());
@@ -1010,6 +1011,7 @@ mod tests {
             "pptx",
             "pdf",
             "rocinante-config",
+            "decisions",
             "github-cli",
             "threejs",
         ] {
@@ -1161,6 +1163,7 @@ mod tests {
             "pptx",
             "pdf",
             "rocinante-config",
+            "decisions",
             "github-cli",
             "threejs",
             // frontend-design is third-party (Apache-2.0) and keeps its own format

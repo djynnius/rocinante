@@ -1,4 +1,5 @@
-//! Compile `shim/rcn_llama.cpp` against the llama.cpp sources llama-cpp-sys-2
+//! Compile `shim/rcn_llama.cpp` (and `shim/rcn_decision.cpp`, the native
+//! decision models) against the llama.cpp sources llama-cpp-sys-2
 //! builds and links, so the shim and the library always come from the same
 //! llama.cpp commit.
 //!
@@ -15,6 +16,7 @@ const SYS_VERSION: &str = "0.1.160";
 
 fn main() {
     println!("cargo:rerun-if-changed=shim/rcn_llama.cpp");
+    println!("cargo:rerun-if-changed=shim/rcn_decision.cpp");
     println!("cargo:rerun-if-changed=shim/rcn_whisper.cpp");
     println!("cargo:rerun-if-changed=whisper");
     println!("cargo:rerun-if-env-changed=ROCINANTE_LLAMA_SRC");
@@ -33,6 +35,7 @@ fn main() {
     build
         .cpp(true)
         .file("shim/rcn_llama.cpp")
+        .file("shim/rcn_decision.cpp")
         .include(src.join("include"))
         .include(src.join("common"))
         .include(src.join("ggml/include"))

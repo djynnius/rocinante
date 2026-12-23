@@ -218,7 +218,15 @@ pub async fn build(
         if let Some(crew) = &crew {
             task = task.with_crew(Arc::clone(crew));
         }
-        tools.register(Arc::new(task));
+        let task = Arc::new(task);
+        tools.register(Arc::clone(&task) as Arc<dyn rocinante_core::tools::Tool>);
+        // Decisions go to fred through `task`, so `decide` needs both.
+        if config.agents.contains_key(rocinante_core::config::FRED) {
+            tools.register(Arc::new(rocinante_core::agent::decide::DecideTool::new(
+                task,
+                Arc::clone(&shared_config),
+            )));
+        }
     }
     tools.register(Arc::new(rocinante_core::toolbox::ToolboxTool::new(config)));
     // This project's pages in Rocinante's own Chrome window, when a
@@ -494,11 +502,12 @@ pub async fn build(
     // injected (injection is `or_insert`, so user definitions always differ
     // or win outright); everything else is user-created. Built-ins stay
     // invocable but only surface in the sidebar while in use.
-    let injected: std::collections::HashSet<&str> = rocinante_core::config::builtin_agents()
-        .into_iter()
-        .filter(|(name, profile)| config.agents.get(*name) == Some(profile))
-        .map(|(name, _)| name)
-        .collect();
+    let injected: std::collections::HashSet<&str> =
+        rocinante_core::config::builtin_agents_for(config)
+            .into_iter()
+            .filter(|(name, profile)| config.agents.get(*name) == Some(profile))
+            .map(|(name, _)| name)
+            .collect();
     let (builtin_agent_names, agent_names): (Vec<String>, Vec<String>) = config
         .agents
         .keys()

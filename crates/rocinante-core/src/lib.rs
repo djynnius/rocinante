@@ -27,6 +27,7 @@ pub mod selfupdate;
 pub mod session;
 pub mod skills;
 pub mod state;
+pub mod systemone;
 pub mod toolbox;
 pub mod tools;
 pub mod wake;

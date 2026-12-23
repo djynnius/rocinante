@@ -214,7 +214,8 @@ impl Scheduler {
                     ProviderConfig::Openai { concurrency, .. }
                     | ProviderConfig::Anthropic { concurrency, .. }
                     | ProviderConfig::Gemini { concurrency, .. }
-                    | ProviderConfig::Bedrock { concurrency, .. } => ProviderPolicy {
+                    | ProviderConfig::Bedrock { concurrency, .. }
+                    | ProviderConfig::Systemone { concurrency, .. } => ProviderPolicy {
                         concurrency: (*concurrency).max(1) as usize,
                         ..Default::default()
                     },

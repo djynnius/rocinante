@@ -32,6 +32,9 @@ pub struct Config {
     /// `[crew]`: persistent subagents for `task` and `@name` messages.
     #[serde(default)]
     pub crew: CrewConfig,
+    /// `[decisions]`: the model `fred` and the `decide` tool use.
+    #[serde(default)]
+    pub decisions: DecisionsConfig,
     /// `[toolbox]`: external CLIs (ferraus, pixelox, …) Rocinante installs
     /// on demand.
     #[serde(default)]
@@ -192,6 +195,20 @@ pub enum ProviderConfig {
         #[serde(default = "default_concurrency")]
         concurrency: u32,
     },
+    /// A decision API (TypeSafe's System One, `POST /v1/systemone`): hosted
+    /// jev at TypeSafe, a self-hosted OpenJev, or any llama-server running a
+    /// decision model. It answers typed questions, not chat: use it as
+    /// `[decisions] model = "<provider>/<model>"`.
+    Systemone {
+        #[serde(default = "default_systemone_url")]
+        base_url: String,
+        /// The variable holding the API key; unset = no key (a local
+        /// OpenJev or llama-server).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_key_env: Option<String>,
+        #[serde(default = "default_concurrency")]
+        concurrency: u32,
+    },
     /// The embedded llama.cpp: GGUF files run inside Rocinante, nothing to
     /// install. Built in as `[providers.local]`; models are `local/<name>`
     /// (see `/localmodel`).
@@ -284,6 +301,13 @@ fn default_concurrency() -> u32 {
 fn default_ollama_url() -> String {
     "http://localhost:11434".into()
 }
+/// TypeSafe's hosted System One API (jev models).
+pub const TYPESAFE_URL: &str = "https://api.typesafe.ai";
+
+fn default_systemone_url() -> String {
+    TYPESAFE_URL.into()
+}
+
 fn default_anthropic_url() -> String {
     "https://api.anthropic.com".into()
 }
@@ -642,6 +666,26 @@ impl Default for CrewConfig {
             max_idle: default_max_idle(),
         }
     }
+}
+
+/// `[decisions]`: which model makes decisions, and how many questions it
+/// takes at once.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionsConfig {
+    /// Unset, `fred` runs on the session's model like the rest of the crew;
+    /// set, every decision goes to this model unless the user names another
+    /// for a decision: a decision model (a local decision GGUF such as
+    /// `local/Julia-1-BF16`, run in-process, or a System One API model
+    /// such as `typesafe/jev-latest`), which answers in one forward pass,
+    /// or any chat model, which `fred` runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Questions sent to the decision model in one payload (default 16);
+    /// more are split across payloads. Applies to the configured decision
+    /// model; another model named for a decision gets the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
 }
 
 /// `[browser]`: the `browser` tool — Rocinante opens this project's pages

@@ -27,6 +27,9 @@ use super::events::{AgentEvent, EventSender, ReplyRouter, SLOT_WAIT_TAG};
 /// Maximum agent nesting: main (0) -> subagent (1) -> subagent (2).
 const MAX_DEPTH: u8 = 2;
 
+/// The task result when a subagent ends without saying anything.
+pub(crate) const NO_REPORT: &str = "subagent finished without a report";
+
 /// Sent once when a subagent ends its turn with no text (thinking models
 /// sometimes leave everything in the reasoning channel).
 pub(crate) const EMPTY_REPORT_NUDGE: &str =
@@ -85,6 +88,21 @@ impl TaskTool {
             crew: None,
             description,
         }
+    }
+
+    /// The model a call to `agent` will run on, by the same rules as
+    /// `run`: the `/submodel` pin, then `call_override`, then the
+    /// profile's model (the session's model when it pins none).
+    pub fn planned_model(&self, agent: &str, call_override: Option<&str>) -> String {
+        let pinned = self.pinned_model.lock().unwrap().clone();
+        let main = self.main_model.lock().unwrap().clone();
+        let profile = self
+            .config
+            .agents
+            .get(agent)
+            .and_then(|p| p.pinned_model(&self.config))
+            .unwrap_or(&main);
+        pick_model_ref(pinned.as_deref(), call_override, profile).to_string()
     }
 
     /// Route the main agent's delegations to persistent crew members.
@@ -409,9 +427,7 @@ impl Tool for TaskTool {
                 )
                 .await
             {
-                Ok(text) if text.trim().is_empty() => {
-                    ToolOutput::error("subagent finished without a report")
-                }
+                Ok(text) if text.trim().is_empty() => ToolOutput::error(NO_REPORT),
                 Ok(text) => ToolOutput::ok(text),
                 Err(e) => ToolOutput::error(e),
             };
@@ -547,9 +563,7 @@ impl Tool for TaskTool {
         );
 
         match result {
-            Ok(turn) if turn.final_text.trim().is_empty() => {
-                ToolOutput::error("subagent finished without a report")
-            }
+            Ok(turn) if turn.final_text.trim().is_empty() => ToolOutput::error(NO_REPORT),
             Ok(turn) => ToolOutput::ok(turn.final_text),
             Err(e) => ToolOutput::error(format!("subagent failed: {e}")),
         }

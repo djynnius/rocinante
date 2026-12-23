@@ -1,4 +1,4 @@
-//! The C surface of `shim/rcn_llama.cpp`.
+//! The C surface of `shim/rcn_llama.cpp` and `shim/rcn_decision.cpp`.
 
 use std::ffi::{c_char, c_void};
 
@@ -9,6 +9,11 @@ pub struct RcnModel {
 
 #[repr(C)]
 pub struct RcnSession {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct RcnDecider {
     _private: [u8; 0],
 }
 
@@ -61,6 +66,18 @@ unsafe extern "C" {
         emit: EmitFn,
         user: *mut c_void,
     ) -> *mut c_char;
+
+    // shim/rcn_decision.cpp
+    pub fn rcn_decider_load(
+        path: *const c_char,
+        n_gpu_layers: i32,
+        n_threads: i32,
+        err: *mut *mut c_char,
+    ) -> *mut RcnDecider;
+    pub fn rcn_decider_free(d: *mut RcnDecider);
+    pub fn rcn_decision_type_of(path: *const c_char) -> i32;
+    pub fn rcn_decider_family(d: *const RcnDecider) -> *mut c_char;
+    pub fn rcn_decider_run(d: *mut RcnDecider, request_json: *const c_char) -> *mut c_char;
 }
 
 /// Take ownership of a shim-allocated string.

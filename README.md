@@ -129,6 +129,16 @@ Full documentation: **[djynnius.github.io/rocinante](https://djynnius.github.io/
   tool fetches the CLI from its GitHub release, verifies its SHA-256, and
   installs it into `~/.rocinante/bin` after you approve (`/toolbox` for
   status, update, remove)
+- **Decisions on the model you choose**: ask Rocinante to decide and the
+  built-in `decisions` skill hands every question to `fred`, the crew's
+  decider: multiple choice, pick-several, scores, true/false, yes/no,
+  numbers and short answers in one request, up to 16 per payload (or your
+  `[decisions] batch_size`). Decision models answer through TypeSafe's
+  System One API and give their odds: a local decision GGUF (Julia-1, kev)
+  runs inside Rocinante's own llama.cpp with nothing to install, and
+  hosted jev, OpenJev or llama-server are reached over HTTP. Any chat model
+  works too, with every answer checked against its question. Choose one
+  with `[decisions] model`
 - **Crew pane**: `/collaborate` shows your persistent subagents — who is
   working on what, who is waiting for a slot — and a message feed; talk to
   any member mid-task with `@naomi …` (`/collaborate` again closes it). Each

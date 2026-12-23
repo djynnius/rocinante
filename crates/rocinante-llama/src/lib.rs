@@ -139,6 +139,16 @@ impl Provider for LlamaProvider {
                 message: format!("local model file not found: {}", path.display()),
             });
         }
+        if is_decision_model(&path) {
+            return Err(ProviderError::Api {
+                status: 400,
+                message: format!(
+                    "{} is a decision model: it answers decisions (choice, score and yes/no \
+                     questions), not chat. Set it as `[decisions] model` and pick a chat model here",
+                    path.display()
+                ),
+            });
+        }
         let estimate = tokens::estimate_messages(&req.messages, &req.tools);
         let cstring = |s: String| {
             CString::new(s).map_err(|_| ProviderError::Wire("message contains a NUL byte".into()))
@@ -277,7 +287,9 @@ fn ensure_init() {
 /// What the worker thread is asked to do.
 enum Msg {
     Turn(Job),
-    /// Free the loaded model, then acknowledge.
+    /// Answer a System One request with a native decision model.
+    Decide(DecideJob),
+    /// Free the loaded models, then acknowledge.
     Release(mpsc::Sender<()>),
 }
 
@@ -356,11 +368,17 @@ pub fn release(timeout: std::time::Duration) -> bool {
 fn run_worker(rx: mpsc::Receiver<Msg>) {
     ensure_init();
     let mut held: Option<Held> = None;
+    let mut decider: Option<HeldDecider> = None;
     while let Ok(msg) = rx.recv() {
         let job = match msg {
             Msg::Turn(job) => job,
+            Msg::Decide(job) => {
+                run_decide(&mut decider, job);
+                continue;
+            }
             Msg::Release(ack) => {
                 held = None;
+                decider = None;
                 let _ = ack.send(());
                 continue;
             }
@@ -378,6 +396,180 @@ fn run_worker(rx: mpsc::Receiver<Msg>) {
         let h = held.as_mut().expect("prepared");
         run_turn(h, &job);
     }
+}
+
+// --------------------------------------------------------------- decisions
+
+/// Whether the GGUF at `path` is a native decision model (its metadata has
+/// `<arch>.decision.type`), which cannot chat. Read once per file.
+pub fn is_decision_model(path: &Path) -> bool {
+    static SEEN: Mutex<Option<std::collections::HashMap<PathBuf, bool>>> = Mutex::new(None);
+    if let Some(&known) = SEEN.lock().unwrap().get_or_insert_default().get(path) {
+        return known;
+    }
+    let Ok(c) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: valid C string; reads the file's metadata only.
+    let ty = unsafe { ffi::rcn_decision_type_of(c.as_ptr()) };
+    let decision = (1..=6).contains(&ty);
+    SEEN.lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert(path.to_path_buf(), decision);
+    decision
+}
+
+/// Why a native decision failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecideError {
+    /// The request does not fit the model (bad questions, too many options,
+    /// a state longer than its context): asking again the same way fails too.
+    BadRequest(String),
+    /// The model could not be loaded or run.
+    Failed(String),
+}
+
+impl std::fmt::Display for DecideError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecideError::BadRequest(m) | DecideError::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+/// A System One response from a native decision model.
+#[derive(Debug, Clone)]
+pub struct Decision {
+    /// The model's decision family (`laya`, `kev`, `openjev`, …).
+    pub family: String,
+    /// `{"answers": {...}, "usage": {...}}`, as `POST /v1/systemone` returns.
+    pub response: Value,
+}
+
+struct DecideJob {
+    path: PathBuf,
+    threads: u32,
+    gpu_layers: Option<i32>,
+    request: CString,
+    reply: tokio::sync::oneshot::Sender<Result<Decision, DecideError>>,
+}
+
+/// The decision model the worker holds, beside any chat model: decision
+/// models are small, and a decision in the middle of a turn should not
+/// unload the model the turn runs on.
+struct HeldDecider {
+    key: (PathBuf, i32, i32),
+    ptr: *mut ffi::RcnDecider,
+    family: String,
+}
+
+impl Drop for HeldDecider {
+    fn drop(&mut self) {
+        // SAFETY: came from rcn_decider_load, freed once.
+        unsafe { ffi::rcn_decider_free(self.ptr) };
+    }
+}
+
+/// Answer a System One request (JSON text: `{"state": ..., "questions":
+/// {...}}`) with the native decision model at `path` (a GGUF whose metadata
+/// has `<arch>.decision.type`), in-process: no server. Text, not a `Value`:
+/// the model reads questions and options in the order the text has them,
+/// and the order changes its answers. The model stays loaded for the next
+/// call.
+pub async fn decide(
+    path: &Path,
+    settings: &LlamaSettings,
+    request: &str,
+) -> Result<Decision, DecideError> {
+    if let Some(missing) = missing_cpu_features() {
+        return Err(DecideError::Failed(format!(
+            "this CPU lacks {missing}, which Rocinante's embedded llama.cpp needs"
+        )));
+    }
+    if !path.is_file() {
+        return Err(DecideError::Failed(format!(
+            "decision model file not found: {}",
+            path.display()
+        )));
+    }
+    let request = CString::new(request)
+        .map_err(|_| DecideError::BadRequest("the request contains a NUL byte".into()))?;
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    worker()
+        .send(Msg::Decide(DecideJob {
+            path: path.to_path_buf(),
+            threads: settings.threads,
+            gpu_layers: settings.gpu_layers,
+            request,
+            reply,
+        }))
+        .map_err(|_| DecideError::Failed("the llama.cpp worker has stopped".into()))?;
+    rx.await
+        .map_err(|_| DecideError::Failed("the llama.cpp worker dropped the decision".into()))?
+}
+
+fn run_decide(held: &mut Option<HeldDecider>, job: DecideJob) {
+    if job.reply.is_closed() {
+        return; // cancelled while queued
+    }
+    let result = decide_on_worker(held, &job);
+    let _ = job.reply.send(result);
+}
+
+fn decide_on_worker(
+    held: &mut Option<HeldDecider>,
+    job: &DecideJob,
+) -> Result<Decision, DecideError> {
+    // SAFETY: plain query after backend init.
+    let offload = unsafe { ffi::rcn_gpu_offload_supported() };
+    let gpu_layers = job.gpu_layers.unwrap_or(if offload { 999 } else { 0 });
+    let threads = if job.threads == 0 {
+        // SAFETY: plain query.
+        unsafe { ffi::rcn_default_threads() }.max(1)
+    } else {
+        job.threads as i32
+    };
+    let key = (job.path.clone(), gpu_layers, threads);
+    if held.as_ref().is_some_and(|h| h.key != key) {
+        *held = None;
+    }
+    if held.is_none() {
+        let path = CString::new(job.path.to_string_lossy().as_bytes())
+            .map_err(|_| DecideError::Failed("model path contains a NUL byte".into()))?;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: valid C string; err receives a shim string on failure.
+        let ptr = unsafe { ffi::rcn_decider_load(path.as_ptr(), gpu_layers, threads, &mut err) };
+        if ptr.is_null() {
+            // SAFETY: err is null or a shim string.
+            return Err(DecideError::Failed(
+                unsafe { ffi::take_string(err) }
+                    .unwrap_or_else(|| format!("could not load {}", job.path.display())),
+            ));
+        }
+        // SAFETY: ptr is live.
+        let family = unsafe { ffi::take_string(ffi::rcn_decider_family(ptr)) }.unwrap_or_default();
+        *held = Some(HeldDecider { key, ptr, family });
+    }
+    let h = held.as_ref().expect("loaded above");
+    // SAFETY: the decider is live and owned by this thread; the request
+    // outlives the call.
+    let raw = unsafe { ffi::take_string(ffi::rcn_decider_run(h.ptr, job.request.as_ptr())) }
+        .ok_or_else(|| DecideError::Failed("llama.cpp returned nothing".into()))?;
+    let response: Value = serde_json::from_str(&raw)
+        .map_err(|e| DecideError::Failed(format!("llama.cpp decision result: {e}")))?;
+    if let Some(message) = response.get("error").and_then(Value::as_str) {
+        let bad = response.get("bad_request").and_then(Value::as_bool) == Some(true);
+        return Err(if bad {
+            DecideError::BadRequest(message.to_string())
+        } else {
+            DecideError::Failed(message.to_string())
+        });
+    }
+    Ok(Decision {
+        family: h.family.clone(),
+        response,
+    })
 }
 
 /// Load the job's model (dropping any other) and a context of the right size.

@@ -39,6 +39,8 @@ const UNTRUSTED_STRIP_TABLES: &[&str] = &[
     "mcp",
     "lsp",
     "agents",
+    // `decisions.model` could name a GGUF the repo ships, or a paid model.
+    "decisions",
     "verification",
     "scrutiny",
     "toolbox",
@@ -374,7 +376,59 @@ pub fn builtin_agents() -> Vec<(&'static str, AgentProfileConfig)> {
                 ),
             },
         ),
+        (
+            FRED,
+            AgentProfileConfig {
+                description: "Decider — makes the calls: answers many questions at once \
+                              (multiple choice, true/false, yes/no, numbers, short answers)."
+                    .to_string(),
+                model: None,
+                tools: Vec::new(),
+                max_turns: 2,
+                system_prompt: Some(
+                    "You are Fred Johnson, the commander who makes the calls. You decide; you \
+                     do not investigate. Every task gives you numbered questions; under each, \
+                     an Answer line says what form its answer takes. Work in this exact order:\n\
+                     1. Read the background and every question.\n\
+                     2. Answer every question in the form its Answer line asks for: exactly \
+                     one listed option, one or more listed options separated by commas, true \
+                     or false, yes or no, a number, or a short answer. Copy option text \
+                     exactly. Never invent an option and never skip a question. If a question \
+                     is unclear, still give the answer that fits the background best.\n\
+                     3. Reply with one line per question and nothing else, in this form:\n\
+                     1: <answer> - <why, in at most 15 words>\n\
+                     2: <answer> - <why, in at most 15 words>\n\
+                     No headings, no markdown, no other text."
+                        .to_string(),
+                ),
+            },
+        ),
     ]
+}
+
+/// The crew member who makes decisions: the `decisions` skill and the
+/// `decide` tool send every decision to him.
+pub const FRED: &str = "fred";
+
+/// The built-in crew as this config shapes it: `fred` runs on
+/// `[decisions] model` when one is set. Injection and the frontend's
+/// "is this the built-in?" check both use it.
+pub fn builtin_agents_for(config: &Config) -> Vec<(&'static str, AgentProfileConfig)> {
+    let mut agents = builtin_agents();
+    let model = config
+        .decisions
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    if let Some(model) = model {
+        for (name, profile) in &mut agents {
+            if *name == FRED {
+                profile.model = Some(model.to_string());
+            }
+        }
+    }
+    agents
 }
 
 /// The embedded llama.cpp is always there as `[providers.local]`, so
@@ -391,7 +445,7 @@ fn inject_local_provider(config: &mut Config) {
 }
 
 fn inject_builtin_agents(config: &mut Config) {
-    for (name, profile) in builtin_agents() {
+    for (name, profile) in builtin_agents_for(config) {
         // User-defined agent of the same name always wins.
         config.agents.entry(name.to_string()).or_insert(profile);
     }
@@ -460,6 +514,18 @@ fn inject_env_providers_with(config: &mut Config, env: rocinante_providers::bedr
             },
         ),
     ];
+    // TypeSafe's hosted decision models (jev): `[decisions] model =
+    // "typesafe/jev-latest"`.
+    if !config.providers.contains_key("typesafe") && env("TYPESAFE_API_KEY").is_some() {
+        config.providers.insert(
+            "typesafe".to_string(),
+            P::Systemone {
+                base_url: crate::config::TYPESAFE_URL.into(),
+                api_key_env: Some("TYPESAFE_API_KEY".into()),
+                concurrency: 4,
+            },
+        );
+    }
     for (name, key_env, provider) in candidates {
         if !config.providers.contains_key(name) && env(key_env).is_some() {
             config.providers.insert(name.to_string(), provider);
@@ -493,6 +559,10 @@ fn drop_keyless_providers(config: &mut Config, env: rocinante_providers::bedrock
         .iter()
         .filter_map(|(name, provider)| match provider {
             ProviderConfig::Ollama { .. } | ProviderConfig::Llamacpp { .. } => None,
+            ProviderConfig::Systemone { api_key_env, .. } => api_key_env
+                .as_deref()
+                .filter(|var| env(var).is_none())
+                .map(|var| (name.clone(), format!("`{var}` is not set"))),
             ProviderConfig::Openai { api_key_env, .. }
             | ProviderConfig::Anthropic { api_key_env, .. }
             | ProviderConfig::Gemini { api_key_env, .. } => env(api_key_env)
@@ -675,6 +745,7 @@ mod tests {
             "avasarala",
             "camina",
             "monica",
+            "fred",
         ] {
             assert!(
                 config.agents.contains_key(name),
@@ -685,6 +756,45 @@ mod tests {
             assert_eq!(profile.model, None);
             assert_eq!(profile.pinned_model(&config), None);
         }
+    }
+
+    #[test]
+    fn fred_decides_on_the_configured_model() {
+        let config =
+            load_project("[decisions]\nmodel = \"local/kev-4b\"\nbatch_size = 32\n").unwrap();
+        let fred = &config.agents[FRED];
+        assert_eq!(fred.model.as_deref(), Some("local/kev-4b"));
+        assert!(fred.tools.is_empty(), "fred only decides");
+        assert_eq!(config.decisions.batch_size, Some(32));
+        // Still the built-in, so the sidebar treats him as crew.
+        let (_, builtin) = builtin_agents_for(&config)
+            .into_iter()
+            .find(|(name, _)| *name == FRED)
+            .unwrap();
+        assert_eq!(&builtin, fred);
+        // Without `[decisions]` he follows the session's model.
+        let plain = load_project("").unwrap();
+        assert_eq!(plain.agents[FRED].model, None);
+        assert_eq!(plain.decisions, Default::default());
+    }
+
+    #[test]
+    fn your_own_fred_wins_over_the_decision_model() {
+        let config = load_project(
+            "[decisions]\nmodel = \"local/kev-4b\"\n[agents.fred]\ndescription = \"mine\"\nmodel = \"qwen3:8b\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.agents[FRED].model.as_deref(), Some("qwen3:8b"));
+        assert_eq!(config.agents[FRED].description, "mine");
+    }
+
+    #[test]
+    fn untrusted_project_cannot_choose_the_decision_model() {
+        let (sanitized, dropped) = sanitize_untrusted_project(
+            "[decisions]\nmodel = \"local/./evil.gguf\"\nbatch_size = 64\n",
+        );
+        assert!(dropped.contains(&"decisions".to_string()), "{dropped:?}");
+        assert!(!sanitized.contains("evil"));
     }
 
     #[test]

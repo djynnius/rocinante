@@ -632,6 +632,11 @@ region = "us-east-1"      # unset = AWS_REGION, AWS_DEFAULT_REGION, ~/.aws/confi
 # profile = "work"        # keys from this ~/.aws/credentials profile
 # api_key_env = "AWS_BEARER_TOKEN_BEDROCK"   # the default
 
+[providers.typesafe]      # decision models (System One API); auto-injected when TYPESAFE_API_KEY is set
+type = "systemone"
+base_url = "https://api.typesafe.ai"   # OpenJev, llama-server: their own URL
+api_key_env = "TYPESAFE_API_KEY"       # leave out for a server without a key
+
 [models]                  # aliases; per-model overrides
 glm    = { provider = "ollama", model = "glm-5.2:cloud", num_ctx = 32768 }
 scout  = { provider = "ollama", model = "qwen3:8b", num_ctx = 16384 }
@@ -686,6 +691,10 @@ show = "badge"            # hidden | badge | findings
 persistent = true         # task delegations go to long-lived members
 max_idle = "30m"          # a member idle this long drops its context
 
+[decisions]               # see Decisions
+# model = "local/kev-4b"  # a decision GGUF, typesafe/jev-latest, or any chat model; unset = the session's model
+batch_size = 16           # questions per payload to the decision model
+
 [toolbox]                 # see Toolbox
 dir = "~/.rocinante/bin"  # installs land here; prepended to PATH for bash
 auto_install = "ask"      # ask | never | always (always only in auto mode)
@@ -716,7 +725,7 @@ Deny rules beat allow rules in every mode.
 
 ## Subagents (the crew)
 
-Rocinante ships a default crew of nine specialists (named after the
+Rocinante ships a default crew of ten specialists (named after the
 Rocinante's crew in *The Expanse*), available via the `task` tool with zero
 config:
 
@@ -731,6 +740,7 @@ config:
 | `avasarala` | Data scientist — EDA, statistics, SQL/DuckDB, wrangling; runs Python/R |
 | `camina` | ML engineer — preprocessing, model selection/tuning, evaluation |
 | `monica` | Media producer — audio and image work with ferraus and pixelox (see Toolbox) |
+| `fred` | Decider — answers many questions at once, on his own model if you give him one (see Decisions) |
 
 The crew know each other. Every member is told the roster and that `holden`
 is the captain of the Rocinante, so a member asked about something that is
@@ -739,7 +749,8 @@ not, can also answer "how do I … in Rocinante?" from this guide, which ships
 inside the binary; if it's unclear whether you mean Rocinante or your project,
 it asks.
 
-`naomi`, `alex`, `bobbie`, `amos`, and `holden` are read-only. `miller`
+`naomi`, `alex`, `bobbie`, `amos`, and `holden` are read-only; `fred` has
+no tools at all, since deciding needs none. `miller`
 carries `bash` solely for web research (the `web-research` skill: curl
 search/fetch with cited sources). `avasarala` and `camina` can run code
 and write files, and they load the matching data-science/ML skills before
@@ -851,6 +862,114 @@ pair stops unloading for the session. If Ollama Cloud ever answers 429, the
 next startup suggests `/config set cloud_concurrency 10` for Max and Team
 plans.
 
+## Decisions
+
+Ask Rocinante to make decisions ("decide these", "which should we use?",
+"yes or no: …", "how urgent is this?") and it loads the built-in
+`decisions` skill, which hands every question to `fred`, the crew's
+decider, through the `decide` tool. The main model only collects the
+questions, gives fred the facts he needs, and reports what was decided.
+
+**Question types.** One request can mix them:
+
+| Type | The answer |
+|---|---|
+| `choice` | exactly one of the options (multiple choice) |
+| `multi` | one or more of the options |
+| `score` | one level of a scale; the options are the levels, lowest first |
+| `true_false` | true or false |
+| `yes_no` | yes or no |
+| `number` | a number, within `min` and `max` when they're given |
+| `text` | a short answer, such as a name |
+
+**The decision model.** Decisions run on the session's model until you
+choose one:
+
+```toml
+[decisions]
+model = "local/Julia-1-BF16"   # a decision GGUF in your model folder, run in-process
+# model = "typesafe/jev-latest" # TypeSafe's hosted jev (System One API)
+# model = "qwen3:8b"            # or any chat model: fred runs on it
+batch_size = 20                 # questions per payload (default 16)
+```
+
+Two kinds of model can decide:
+
+- **A decision model** answers each question in one forward pass, with no
+  text generated, and says how sure it is. These models use TypeSafe's
+  System One API: choice, score and yes/no questions about a state. There
+  are two ways to run one:
+  - **A local decision GGUF** runs inside Rocinante on its embedded
+    llama.cpp, with nothing to install. These are Julia-1, kev, OpenJev
+    models and the rest of the openjev, lev, kev, nimble, laya and clef
+    families. Rocinante knows one by its metadata
+    (`<arch>.decision.type`). It uses llama-server's own decision code,
+    so the answers are the same as llama-server gives.
+  - **A System One API** is reached over HTTP. That's hosted jev at
+    TypeSafe (set `TYPESAFE_API_KEY` and the `typesafe` provider switches
+    on), a self-hosted OpenJev, or any llama-server running a decision
+    model:
+
+    ```toml
+    [providers.openjev]
+    type = "systemone"
+    base_url = "http://127.0.0.1:8000"   # OpenJev; llama-server: http://127.0.0.1:8080
+    # api_key_env = "OPENJEV_API_KEY"    # when the server wants a key
+
+    [decisions]
+    model = "openjev/jev-latest"
+    ```
+
+  The API is retried on 429, 503 and 529 (overloaded), with backoff.
+- **A chat model** of any kind: a local chat GGUF, an Ollama tag, a
+  `[models]` alias or a cloud model. fred runs on it and answers each
+  question with a reason.
+
+Name another model in a request ("decide these with jev") and that request
+uses it instead. A `/submodel` pin on fred beats both, as it does for every
+subagent.
+
+**What comes back.** One line per question. A decision model gives its
+odds:
+- `confidence 0.82` for a choice or a score (0 is a guess, 1 is certain);
+- `P(yes) 0.91` for yes/no and true/false;
+- one chance per option for `multi`.
+
+Answers below 0.3 confidence (or yes/no odds between 0.35 and 0.65) are
+marked LOW CONFIDENCE. A chat model's answers are checked against the form
+their question asked for. An option that wasn't offered, a number out of
+range, or a missing line is asked again once; if it still doesn't fit, the
+question comes back as NO DECISION rather than a guess, and you're told
+which.
+
+**What a decision model can't answer.** System One has choice, score and
+yes/no questions, so:
+- `multi` is asked as one yes/no per option;
+- a `number` with whole-number `min` and `max` at most 9 apart is asked as
+  a score over those numbers;
+- `text` questions and other numbers come back as NO DECISION, with a
+  suggestion to ask a chat model for them.
+
+Small decision models answer per-option `multi` questions less reliably
+than a single choice, so check those odds.
+
+**Payload size.** The tool sends at most 16 questions to the model at once
+and splits a bigger set across payloads. For a decision model, a `multi`
+counts once per option. Raise `batch_size` if your model handles more
+(Julia-1 takes 20, kev 32), or lower it if it starts dropping answers. It
+applies to the `[decisions]` model; a model named in one request gets 16.
+
+**Memory and trust.** A local decision model stays loaded beside your local
+chat model; decision models are small (Julia-1 is 0.3 GB). A local chat
+GGUF used as fred's model is a second chat model: Rocinante swaps between
+it and your main GGUF for every payload, so prefer a decision GGUF or a
+cloud model there.
+
+A project's own config can't set `[decisions]` until you `/trust` it, since
+it could point at a GGUF the repo ships. With the built-in crew off
+(`builtin_agents = false`) there is no fred and no `decide` tool, and
+Rocinante says so instead of deciding for you.
+
 ## Skills
 
 ### Where skills come from
@@ -882,7 +1001,7 @@ skill for X" or "install the Y skill from github" — the `skill-maker`
 built-in walks it through authoring, git installs (with a
 review-before-install rule), and troubleshooting.
 
-### Built-in library (51)
+### Built-in library (52)
 
 All written as explicit checklists so even small local models follow them:
 
@@ -915,6 +1034,8 @@ All written as explicit checklists so even small local models follow them:
   `pixelox` (photo editing, graphics, SVG) and `pixelox-retouch`. They drive
   the ferraus and pixelox CLIs, which Rocinante installs on first use (see
   Toolbox).
+- **Decisions**: `decisions` (any mix of question types, answered by `fred`
+  on your decision model and checked; see Decisions)
 - **Meta**: `skill-maker`, `rocinante-config` (the `/config` command's
   brain: edits `~/.rocinante/config.toml` safely — full schema, never
   stores API keys), `rocinante-help` (answers "how do I … in Rocinante?" from
@@ -1201,7 +1322,7 @@ its security-relevant keys, keeping only the harmless ones:
 
 | Dropped until trusted | Always applied |
 |---|---|
-| `[providers]`, `[mcp]`, `[lsp]`, `[agents]` | `[models]`, `[brainbox]`, `[context]` |
+| `[providers]`, `[mcp]`, `[lsp]`, `[agents]`, `[decisions]` | `[models]`, `[brainbox]`, `[context]` |
 | `[scrutiny]`/`[verification]` (`check_command` runs a shell command) | `[learning]`, `[crew]` |
 | `[toolbox]` (its `dir` goes on PATH; `tools` name downloads) | `permissions.deny` (only restricts) |
 | `[browser]` (its `path` names a program to run) | |

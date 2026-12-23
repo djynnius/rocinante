@@ -1,6 +1,6 @@
 ---
 name: rocinante-config
-description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini, bedrock, xai/Grok, nvidia), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud, reply voice, ElevenLabs voices, wake word). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
+description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini, bedrock, xai/Grok, nvidia, systemone decision APIs such as TypeSafe jev and OpenJev), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the decision model ([decisions]: a decision GGUF, a System One model or a chat model, and questions per payload), the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud, reply voice, ElevenLabs voices, wake word). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
 ---
 
 # Rocinante configuration
@@ -213,6 +213,26 @@ For a cloud provider (openai, anthropic, gemini, bedrock) the key is `concurrenc
 [crew]
 persistent = true            # false = a fresh subagent per task call
 max_idle = "30m"             # forms like 30m, 2h
+```
+
+**Decisions** (the model that makes decisions, and how many questions it gets at once):
+
+```toml
+[decisions]
+model = "FILL_IN_MODEL"      # a decision GGUF (local/FILE_NAME_WITHOUT_.gguf, runs inside Rocinante), a System One model (typesafe/jev-latest), or any chat model
+batch_size = 16              # questions per payload; raise only if the user says their model handles more
+```
+
+A decision model behind a System One API (OpenJev, or llama-server running a decision model). Hosted jev needs only `TYPESAFE_API_KEY` set: the `typesafe` provider switches on by itself.
+
+```toml
+[providers.FILL_IN_NAME]
+type = "systemone"
+base_url = "FILL_IN_URL"     # OpenJev: http://127.0.0.1:8000, llama-server: http://127.0.0.1:8080
+# api_key_env = "FILL_IN_VAR" # only when the server wants a key
+
+[decisions]
+model = "FILL_IN_NAME/jev-latest"
 ```
 
 **Toolbox** (external CLIs such as ferraus and pixelox installed on first use):

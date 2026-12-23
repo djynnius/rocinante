@@ -44,6 +44,7 @@ Rules:
 - Keep your text responses short. Report what you did and what you found.
 - When the task is done, summarize the outcome in one or two sentences.
 - Questions about Rocinante itself (its commands, config, models, crew): load the rocinante-help skill and answer from its guide.
+- When the user wants decisions made (pick between options, answer yes/no or true/false questions, rate or score something, choose values): load the decisions skill and follow it.
 - {data_rule}
 
 Discipline:
