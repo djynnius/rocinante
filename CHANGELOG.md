@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.11.0] — 2026-12-23
+
+Decisions: fred decides, and decision models answer, inside Rocinante or
+over a System One API.
+
 ### Added
 - **Decisions, made by `fred`.** Ask Rocinante to decide something and the
   new built-in `decisions` skill sends every question to `fred`, a new crew
@@ -20,7 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   runs inside Rocinante on its embedded llama.cpp, with nothing to install.
   It answers choice, score and yes/no questions in one forward pass each,
   with its odds, using llama-server's own System One code: the answers
-  are the same as `llama-server`'s. A kev, openjev, lev or nimble model
+  match `llama-server`'s. A kev, openjev, lev or nimble model
   reads the state once and keeps it, so each further question costs only
   its own words: 16 questions about a 900-token ticket take 4 s on Kev-4B
   instead of 40, and the same state asked again 1.4 s. Picked as a chat
