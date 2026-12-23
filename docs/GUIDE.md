@@ -959,8 +959,17 @@ counts once per option. Raise `batch_size` if your model handles more
 (Julia-1 takes 20, kev 32), or lower it if it starts dropping answers. It
 applies to the `[decisions]` model; a model named in one request gets 16.
 
+**Speed.** A kev, openjev, lev or nimble model reads the state once per
+payload and keeps it, so each further question costs only its own words,
+and the next payload about the same state skips the state. On an Apple M1
+Pro, 16 questions about a 900-token ticket take 4 s on Kev-4B (40 s if it
+read the ticket per question), and the same state asked again 1.4 s. One
+question takes as long as before. Julia-1 and the other laya models read
+each question with its state, which is quick for a model that small (16
+questions in about 1 s).
+
 **Memory and trust.** A local decision model stays loaded beside your local
-chat model; decision models are small (Julia-1 is 0.3 GB). A local chat
+chat model (Julia-1 takes 0.3 GB, Kev-4B 3 GB). A local chat
 GGUF used as fred's model is a second chat model: Rocinante swaps between
 it and your main GGUF for every payload, so prefer a decision GGUF or a
 cloud model there.

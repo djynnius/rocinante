@@ -94,6 +94,147 @@ async fn a_decision_model_answers_every_type_in_one_request() {
     release();
 }
 
+const STATE: &str = "Order 5521. I was charged twice for the same order, on December 1st and 3rd, \
+    $249.99 each. Tracking has not moved since the package left the Memphis hub on the 5th. I \
+    emailed support three times and got only automated replies. It is a gift for my daughter's \
+    birthday on the 20th. I want the duplicate charge refunded, or I will dispute it with my bank.";
+
+/// 16 questions of every type, as ordered JSON text (option order changes
+/// a decision model's answers, and serde_json would sort the keys).
+fn questions() -> Vec<(String, String)> {
+    let choice = |i: &str, opts: &[&str]| {
+        let c: Vec<String> = opts.iter().map(|o| format!("{}:null", json!(o))).collect();
+        format!(
+            r#"{{"type":"choice","instructions":{},"criteria":{{{}}}}}"#,
+            json!(i),
+            c.join(",")
+        )
+    };
+    let score = |i: &str, levels: &[&str]| {
+        format!(
+            r#"{{"type":"score","instructions":{},"criteria":{}}}"#,
+            json!(i),
+            json!(levels)
+        )
+    };
+    let noul = |i: &str| format!(r#"{{"type":"noul","instructions":{}}}"#, json!(i));
+    let all = [
+        choice(
+            "Which team should handle this?",
+            &["billing", "shipping", "technical", "retention"],
+        ),
+        noul("Is the customer asking for a refund?"),
+        noul("Is the customer angry?"),
+        score(
+            "How urgent is this?",
+            &["can wait", "this week", "today", "right now"],
+        ),
+        noul("Does the customer mention a deadline?"),
+        noul("Is the customer threatening a bank dispute?"),
+        choice(
+            "What is the main problem?",
+            &["duplicate charge", "late delivery", "broken item"],
+        ),
+        score(
+            "How likely is the customer to leave?",
+            &["unlikely", "maybe", "likely"],
+        ),
+        noul("Has the customer already contacted support?"),
+        noul("Is the item a gift?"),
+        choice(
+            "Which reply tone fits best?",
+            &["apologetic", "neutral", "firm"],
+        ),
+        noul("Does the customer want the package tracked?"),
+        score(
+            "How long has the customer been waiting?",
+            &["hours", "days", "weeks", "months"],
+        ),
+        noul("Is this a new customer?"),
+        noul("Should a manager see this ticket?"),
+        choice(
+            "Which hub is mentioned?",
+            &["Memphis", "Louisville", "Chicago"],
+        ),
+    ];
+    all.into_iter()
+        .enumerate()
+        .map(|(i, q)| (format!("q{:02}", i + 1), q))
+        .collect()
+}
+
+fn body(state: &str, questions: &[(String, String)]) -> String {
+    let qs: Vec<String> = questions
+        .iter()
+        .map(|(id, q)| format!("{}:{q}", json!(id)))
+        .collect();
+    format!(
+        r#"{{"state":{},"questions":{{{}}}}}"#,
+        json!(state),
+        qs.join(",")
+    )
+}
+
+/// The odds of an answer: P(true), or the probability of each option.
+fn odds(answer: &Value) -> Vec<f64> {
+    match answer["probabilities"].as_object() {
+        Some(p) => p.values().map(|v| v.as_f64().unwrap()).collect(),
+        None => vec![answer["noul"].as_f64().unwrap()],
+    }
+}
+
+/// A payload holds 1 to 16 questions (`[decisions] batch_size` is the most,
+/// not the usual), and a question's answer must not depend on how many
+/// share its payload: the prompts share the state's evaluation, and are
+/// evaluated together, so every size is asked and checked against the
+/// question asked alone. Each request follows one about another state, so
+/// none finds its state already evaluated.
+#[tokio::test]
+async fn every_payload_size_answers_each_question_as_if_asked_alone() {
+    let Some(path) = model() else {
+        return;
+    };
+    let s = LlamaSettings::default();
+    let all = questions();
+    let other = body("A different ticket.", &all[..1]);
+    let first = decide(&path, &s, &other).await.expect("decision");
+    if matches!(first.family.as_str(), "nimble" | "clef") {
+        // these see every question of a payload in each prompt
+        release();
+        return;
+    }
+    let mut alone = Vec::new();
+    for q in &all {
+        decide(&path, &s, &other).await.expect("decision");
+        let d = decide(&path, &s, &body(STATE, std::slice::from_ref(q)))
+            .await
+            .expect("decision");
+        alone.push(odds(&d.response["answers"][&q.0]));
+    }
+    let mut worst = 0.0f64;
+    for n in 1..=all.len() {
+        decide(&path, &s, &other).await.expect("decision");
+        let t = std::time::Instant::now();
+        let d = decide(&path, &s, &body(STATE, &all[..n]))
+            .await
+            .expect("decision");
+        let answers = d.response["answers"].as_object().unwrap();
+        assert_eq!(answers.len(), n, "{n} questions");
+        for (i, (id, _)) in all[..n].iter().enumerate() {
+            for (a, b) in odds(&answers[id]).iter().zip(&alone[i]) {
+                worst = worst.max((a - b).abs());
+                assert!(
+                    (a - b).abs() < 2e-3,
+                    "{n} questions, {id}: {a} vs {b} alone"
+                );
+            }
+        }
+        eprintln!("{n:>2} questions: {:.2}s", t.elapsed().as_secs_f64());
+    }
+    eprintln!("largest difference from a question asked alone: {worst:.1e}");
+    release();
+}
+
 #[tokio::test]
 async fn a_bad_request_says_what_is_wrong() {
     let Some(path) = model() else {

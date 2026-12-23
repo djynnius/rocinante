@@ -9,7 +9,10 @@
 // and send_decision() in server-context.cpp, same llama.cpp commit) without
 // the HTTP server: the same prompts, the same places the scores are read,
 // the same temperatures and confidence formulas, so a GGUF answers here as
-// it would behind `llama-server`. Images are not supported.
+// it would behind `llama-server`. One difference: a causal model reads the
+// state of a request once and goes on from a copy of it for each question
+// (see evaluate_shared), which moves its odds only by rounding (under 1e-3
+// on kev). Images are not supported.
 //
 // The C surface: JSON in (a System One request body), JSON out (its
 // response, or {"error": ..., "bad_request": bool}). Every entry point
@@ -289,8 +292,9 @@ struct rcn_decider {
     size_t      max_head_tokens   = 0;
     size_t      max_option_tokens = 48;
 
-    // Tokens whose K/V sit in sequence 0 (causal families share the state
-    // prefix between questions).
+    // Causal families: the beginning that the prompts of the last request
+    // shared (the state, mostly), kept in sequence 0 for the next one; each
+    // prompt goes on from a copy of it in sequence 1.
     std::vector<llama_token> cached;
 
     // ---- setup (llama-server: server_decision_context::init) ----
@@ -692,9 +696,9 @@ struct rcn_decider {
 
     // ---- evaluation (llama-server: send_decision) ----
 
-    // A context that holds `n_tokens` in one batch: the outputs a decision
-    // reads must come from one batch, and a non-causal model sees the whole
-    // prompt at once anyway.
+    // A context of at least `n_tokens`, all of them in one batch: the
+    // outputs a decision reads must come from one batch, and a non-causal
+    // model sees a whole prompt at once.
     void ensure_ctx(size_t n_tokens) {
         if (ctx != nullptr && n_ctx >= n_tokens) {
             return;
@@ -720,7 +724,8 @@ struct rcn_decider {
         cp.n_ctx                = n;
         cp.n_batch              = n;
         cp.n_ubatch             = n;
-        cp.n_seq_max            = 1;
+        cp.n_seq_max            = can_share_prompt() ? 2 : 1;
+        cp.kv_unified           = true;  // sequence 1 shares the K/V of the beginning
         cp.n_threads            = n_threads;
         cp.n_threads_batch      = n_threads;
         cp.no_perf              = true;
@@ -736,56 +741,25 @@ struct rcn_decider {
         n_ctx = n;
     }
 
-    std::vector<float> evaluate(const task_t & task) {
-        const size_t n = task.tokens.size();
-        if (n == 0) {
-            throw std::runtime_error("the decision prompt is empty");
-        }
-        ensure_ctx(n);
-        llama_memory_t mem = llama_get_memory(ctx);
-
-        // Causal families keep the shared beginning of the prompt (the state,
-        // usually) from the last question; every position a score is read at
-        // must be in the part decoded now.
-        size_t keep = 0;
-        if (mem != nullptr && can_share_prompt()) {
-            while (keep < cached.size() && keep < n && cached[keep] == task.tokens[keep]) {
-                keep++;
-            }
-            keep              = std::min(keep, n - 1);
-            const int32_t pos = task.pos_first();
-            if (pos >= 0) {
-                keep = std::min(keep, (size_t) pos);
-            }
-            if (!llama_memory_seq_rm(mem, 0, (llama_pos) keep, -1)) {
-                llama_memory_clear(mem, true);
-                keep = 0;
-            }
-        } else if (mem != nullptr) {
-            llama_memory_clear(mem, true);
-        }
-        cached.clear();
-
-        const bool   all_out = task.need_embd();
-        common_batch batch(ctx);
-        for (size_t i = keep; i < n; i++) {
-            const int32_t idx = batch.add(task.tokens[i], (llama_pos) i, 0, all_out || i + 1 == n);
-            if (!task.order.empty()) {
-                batch.tokens[idx].decision_order = task.order[i];
-            }
-        }
+    void decode(common_batch & batch) {
         const int32_t rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (rc != 0) {
+            llama_memory_t mem = llama_get_memory(ctx);
             if (mem != nullptr) {
                 llama_memory_clear(mem, true);
             }
+            cached.clear();
             throw std::runtime_error(string_format("llama.cpp failed to evaluate the decision prompt (%d)", rc));
         }
-        cached = task.tokens;
+    }
 
+    // The scores of a prompt whose tokens from position `pos0` on were the
+    // last batch.
+    std::vector<float> read_scores(const task_t & task, int32_t pos0) const {
+        const int32_t      n = (int32_t) task.tokens.size();
         std::vector<float> scores;
         if (!task.labels.empty()) {
-            const float * logits = llama_get_logits_ith(ctx, -1);
+            const float * logits = llama_get_logits_ith(ctx, n - 1 - pos0);
             if (logits == nullptr) {
                 throw std::runtime_error("failed to get logits");
             }
@@ -799,13 +773,12 @@ struct rcn_decider {
             return scores;
         }
 
-        // every decoded token is an output: batch index = position - keep
+        // every decoded token is an output
         auto get_embd = [&](int32_t pos) -> const float * {
-            const int32_t i = pos - (int32_t) keep;
-            return i >= 0 && i < (int32_t) (n - keep) ? llama_get_embeddings_ith(ctx, i) : nullptr;
+            return pos >= pos0 && pos < n ? llama_get_embeddings_ith(ctx, pos - pos0) : nullptr;
         };
         for (int32_t i = 0; i < task.n_scores; i++) {
-            const float * e = i < (int32_t) (n - keep) ? llama_get_embeddings_ith(ctx, i) : nullptr;
+            const float * e = i < n - pos0 ? llama_get_embeddings_ith(ctx, i) : nullptr;
             if (e == nullptr) {
                 throw std::runtime_error("failed to get embeddings");
             }
@@ -833,6 +806,125 @@ struct rcn_decider {
             scores.push_back(dot / sqrtf((float) n_pointer));
         }
         return scores;
+    }
+
+    // Causal families. The prompts of a request begin alike (the state comes
+    // first), so the beginning is decoded once, into sequence 0, and kept for
+    // the next request; each prompt then goes on from a copy of it in
+    // sequence 1, so only its own part (the question) is decoded. Every
+    // position a score is read at is after the beginning. `probe` is a prompt
+    // of the same state and another question: what the prompts share with it
+    // is the beginning, however many there are (a recurrent state can't be
+    // cut back, so one question's own text must not be in sequence 0 when
+    // the next request asks another about the same state).
+    std::vector<std::vector<float>> evaluate_shared(const std::vector<task_t> & tasks, const task_t & probe) {
+        size_t p = tasks[0].tokens.size();
+        for (size_t at = 0; at <= tasks.size(); at++) {
+            const task_t & t = at < tasks.size() ? tasks[at] : probe;
+            size_t         k = 0;
+            while (k < p && k < t.tokens.size() && t.tokens[k] == tasks[0].tokens[k]) {
+                k++;
+            }
+            p = std::min(k, t.tokens.size() - 1);
+            if (at < tasks.size() && t.pos_first() >= 0) {
+                p = std::min(p, (size_t) t.pos_first());
+            }
+        }
+        const std::vector<llama_token> prefix(tasks[0].tokens.begin(), tasks[0].tokens.begin() + p);
+
+        size_t n_max = 0;
+        for (const task_t & t : tasks) {
+            n_max = std::max(n_max, t.tokens.size());
+        }
+        ensure_ctx(n_max);
+        llama_memory_t mem = llama_get_memory(ctx);
+        if (mem == nullptr) {
+            throw std::runtime_error("the decision model has no memory to share the prompt in");
+        }
+
+        // sequence 0: the beginning, kept from the last request as far as it
+        // matches (a recurrent state can only be kept whole)
+        llama_memory_seq_rm(mem, 1, -1, -1);
+        size_t keep = 0;
+        while (keep < cached.size() && keep < p && cached[keep] == prefix[keep]) {
+            keep++;
+        }
+        if (keep < cached.size() && !llama_memory_seq_rm(mem, 0, (llama_pos) keep, -1)) {
+            llama_memory_clear(mem, true);
+            keep = 0;
+        }
+        cached.resize(keep);
+        if (keep < p) {
+            common_batch batch(ctx);
+            for (size_t i = keep; i < p; i++) {
+                batch.add(prefix[i], (llama_pos) i, 0, false);
+            }
+            decode(batch);
+            cached = prefix;
+        }
+
+        std::vector<std::vector<float>> scores;
+        for (const task_t & task : tasks) {
+            const bool   all = task.need_embd();
+            common_batch batch(ctx);
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            for (size_t i = p; i < task.tokens.size(); i++) {
+                batch.add(task.tokens[i], (llama_pos) i, 1, all || i + 1 == task.tokens.size());
+            }
+            decode(batch);
+            scores.push_back(read_scores(task, (int32_t) p));
+            llama_memory_seq_rm(mem, 1, -1, -1);
+        }
+        return scores;
+    }
+
+    // Families that see a whole prompt at once (laya, clef): one prompt in a
+    // batch. (Several prompts in one batch, each its own sequence, are no
+    // faster for laya, and its answers move by a few hundredths.)
+    std::vector<std::vector<float>> evaluate_each(const std::vector<task_t> & tasks) {
+        size_t n_max = 0;
+        for (const task_t & t : tasks) {
+            n_max = std::max(n_max, t.tokens.size());
+        }
+        ensure_ctx(n_max);
+        llama_memory_t                  mem = llama_get_memory(ctx);
+        std::vector<std::vector<float>> scores;
+        for (const task_t & task : tasks) {
+            if (mem != nullptr) {
+                llama_memory_clear(mem, true);
+            }
+            const bool   all = task.need_embd();
+            common_batch batch(ctx);
+            for (size_t i = 0; i < task.tokens.size(); i++) {
+                const int32_t idx = batch.add(task.tokens[i], (llama_pos) i, 0, all || i + 1 == task.tokens.size());
+                if (!task.order.empty()) {
+                    batch.tokens[idx].decision_order = task.order[i];
+                }
+            }
+            decode(batch);
+            scores.push_back(read_scores(task, 0));
+        }
+        return scores;
+    }
+
+    std::vector<std::vector<float>> evaluate(const std::vector<task_t> & tasks, const task_t * probe = nullptr) {
+        for (const task_t & t : tasks) {
+            if (t.tokens.empty()) {
+                throw std::runtime_error("the decision prompt is empty");
+            }
+        }
+        if (can_share_prompt()) {
+            return evaluate_shared(tasks, probe != nullptr && !probe->tokens.empty() ? *probe : tasks[0]);
+        }
+        return evaluate_each(tasks);
+    }
+
+    // The first question with other instructions: a prompt that shares
+    // only the state's part with the others.
+    task_t probe_task(const json & state, const std::vector<question_t> & questions) const {
+        question_t other   = questions[0];
+        other.instructions = other.instructions == json("0") ? json("1") : json("0");
+        return fill_task(state, questions, other, 0);
     }
 
     // ---- answer ----
@@ -934,7 +1026,7 @@ struct rcn_decider {
         int64_t     n_tokens  = 0;
         if (is_joint()) {
             const task_t task   = fill_task_joint(state, questions);
-            const auto   scores = evaluate(task);
+            const auto   scores = evaluate({ task })[0];
             n_tokens            = (int64_t) task.tokens.size();
             size_t at           = 0;
             for (const auto & q : questions) {
@@ -947,14 +1039,24 @@ struct rcn_decider {
                 answers[q.id] = format_answer(q, one);
             }
         } else {
+            // every prompt of the request (a question, or one of its
+            // variants), evaluated together
+            std::vector<task_t> tasks;
             for (const auto & q : questions) {
-                std::vector<std::vector<float>> scores;
                 for (size_t v = 0; v < n_variants(q); v++) {
-                    const task_t task = fill_task(state, questions, q, v);
-                    n_tokens += (int64_t) task.tokens.size();
-                    scores.push_back(evaluate(task));
+                    tasks.push_back(fill_task(state, questions, q, v));
+                    n_tokens += (int64_t) tasks.back().tokens.size();
                 }
-                answers[q.id] = format_answer(q, scores);
+            }
+            const task_t probe  = can_share_prompt() ? probe_task(state, questions) : task_t();
+            auto         scores = evaluate(tasks, &probe);
+            size_t       at     = 0;
+            for (const auto & q : questions) {
+                const size_t                    n = n_variants(q);
+                std::vector<std::vector<float>> mine(std::make_move_iterator(scores.begin() + at),
+                                                     std::make_move_iterator(scores.begin() + at + n));
+                at += n;
+                answers[q.id] = format_answer(q, mine);
             }
         }
         json usage            = json::object();
