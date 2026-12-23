@@ -195,7 +195,7 @@ impl Tool for DecideTool {
         let on = self.task.planned_model(FRED, model);
         let size = self.batch_size(&on, model);
         // A decision model answers directly; a chat model runs fred.
-        match Backend::for_model(&self.config, &on) {
+        match Backend::find(&self.config, &on).await {
             Ok(Some(backend)) => {
                 return decide_with(&backend, size, &questions, context)
                     .await
@@ -1530,6 +1530,12 @@ mod tests {
         BusyOnce,
         /// 401 on every request.
         Refuse,
+        /// Google's Gemini Decisions API: answers only `POST
+        /// /v1beta/decisions` with its key in `x-goog-api-key`.
+        Gemini,
+        /// Ollama: `/api/show` says clef is a decision model (any other is
+        /// a chat model), and `/v1/systemone` answers.
+        Ollama,
     }
 
     /// A System One server that answers every question the same way and
@@ -1576,7 +1582,28 @@ mod tests {
                         kept.push(body.clone());
                         kept.len()
                     };
+                    let gemini_ok = head.starts_with("post /v1beta/decisions ")
+                        && head.contains("\r\nx-goog-api-key: ")
+                        && !head.contains("\r\nauthorization:");
                     let (status, extra, reply) = match mode {
+                        Mock::Ollama if head.starts_with("post /api/show ") => {
+                            let caps = if body.contains("clef") {
+                                json!(["decision", "vision"])
+                            } else {
+                                json!(["completion", "tools"])
+                            };
+                            ("200 OK", "", json!({"capabilities": caps}))
+                        }
+                        Mock::Ollama if !head.starts_with("post /v1/systemone ") => (
+                            "400 Bad Request",
+                            "",
+                            json!({"error": "clef is a decision model and only supports /v1/systemone"}),
+                        ),
+                        Mock::Gemini if !gemini_ok => (
+                            "404 Not Found",
+                            "",
+                            json!({"error": {"code": 404, "message": format!("not the Decisions API: {}", head.lines().next().unwrap_or(""))}}),
+                        ),
                         Mock::Refuse => (
                             "401 Unauthorized",
                             "",
@@ -1849,6 +1876,161 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert!(
             out.content.contains("decision model, in-process) decided:"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("NO DECISION"), "{}", out.content);
+        assert!(out.content.contains("1. Which team should handle this? → "));
+        assert!(fred.payloads.lock().unwrap().is_empty());
+    }
+
+    /// `ollama/clef:cloud` is what a user writes: Ollama says it is a
+    /// decision model, so it is asked on Ollama's System One API (Ollama's
+    /// chat refuses it), and a chat model there stays a chat model.
+    #[tokio::test]
+    async fn a_decision_model_on_ollama_is_asked_on_its_system_one_api() {
+        let (url, bodies) = spawn_systemone(Mock::Ollama).await;
+        let toml = format!(
+            "[providers.ollama]\ntype = \"ollama\"\nbase_url = \"{url}\"\n\n\
+             [decisions]\nmodel = \"ollama/clef:cloud\"\n"
+        );
+        let (decide, fred, dir) = fred_answering(&toml, &[]);
+        let out = decide
+            .run(
+                json!({
+                    "questions": [{"question": "Route?", "options": ["shipping", "billing"]}],
+                    "context": "the ticket"
+                }),
+                &ctx(),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let host = url.trim_start_matches("http://");
+        assert!(
+            out.content
+                .starts_with(&format!("clef:cloud (System One at {host}) decided")),
+            "{}",
+            out.content
+        );
+        assert!(fred.payloads.lock().unwrap().is_empty());
+        let asked = bodies.lock().unwrap().clone();
+        assert!(asked.iter().any(|b| b.contains("\"state\":\"the ticket\"")));
+
+        let config = crate::config::load_from(
+            &dir.path().join("config.toml"),
+            &dir.path().join("none.toml"),
+        )
+        .unwrap();
+        for name in ["clef:cloud", "ollama/clef:cloud"] {
+            assert!(
+                matches!(
+                    Backend::find(&config, name).await,
+                    Ok(Some(Backend::Http { .. }))
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(Backend::find(&config, "ollama/qwen3:8b").await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn gemini_decision_2_answers_on_the_gemini_decisions_api() {
+        let (url, bodies) = spawn_systemone(Mock::Gemini).await;
+        // HOME stands in for the key: any variable that is set
+        let (decide, fred, _dir) = fred_answering(
+            &format!(
+                "[providers.gemini]\ntype = \"gemini\"\nbase_url = \"{url}\"\n\
+                 api_key_env = \"HOME\"\n\n[decisions]\nmodel = \"gemini/gemini-decision-2\"\n"
+            ),
+            &[],
+        );
+        let out = decide
+            .run(
+                json!({
+                    "questions": [
+                        {"question": "Route?", "options": ["shipping", "billing"]},
+                        {"question": "Ship now?", "type": "yes_no"},
+                        {"question": "Which apply?", "type": "multi", "options": ["a", "b"]}
+                    ],
+                    "context": "the ticket"
+                }),
+                &ctx(),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content
+                .starts_with("gemini-decision-2 (Gemini Decisions API) decided"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("1. Route? → "), "{}", out.content);
+        assert!(!out.content.contains("NO DECISION"), "{}", out.content);
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        let body: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(body["model"], json!("gemini-decision-2"));
+        assert_eq!(body["input"], json!("the ticket"));
+        assert!(body.get("state").is_none());
+        assert_eq!(body["questions"]["q001"]["criteria"]["shipping"], json!(""));
+        assert_eq!(
+            body["questions"]["q003"]["criteria"]["true_description"],
+            json!("a applies")
+        );
+        assert!(fred.payloads.lock().unwrap().is_empty());
+    }
+
+    /// A real decision API: `RCN_TEST_DECISION_URL` (Ollama is
+    /// `http://localhost:11434`, Gemini `https://generativelanguage.googleapis.com`),
+    /// `RCN_TEST_DECISION_MODEL` (`clef:cloud`, `jev-latest`,
+    /// `gemini-decision-2`, …), `RCN_TEST_DECISION_KEY_ENV` when it wants a
+    /// key, and `RCN_TEST_DECISION_TYPE` for another provider type than
+    /// `systemone` (`gemini`, or `ollama` for a decision model on an Ollama
+    /// provider). Four questions
+    /// at three per payload: two payloads.
+    #[tokio::test]
+    async fn a_live_decision_api_decides() {
+        let (Ok(url), Ok(model)) = (
+            std::env::var("RCN_TEST_DECISION_URL"),
+            std::env::var("RCN_TEST_DECISION_MODEL"),
+        ) else {
+            return;
+        };
+        let kind = std::env::var("RCN_TEST_DECISION_TYPE").unwrap_or("systemone".into());
+        let key = std::env::var("RCN_TEST_DECISION_KEY_ENV")
+            .map(|k| format!("api_key_env = \"{k}\"\n"))
+            .unwrap_or_default();
+        let (decide, fred, _dir) = fred_answering(
+            &format!(
+                "[providers.live]\ntype = \"{kind}\"\nbase_url = \"{url}\"\n{key}\n\
+                 [decisions]\nmodel = \"live/{model}\"\nbatch_size = 3\n"
+            ),
+            &[],
+        );
+        let out = decide
+            .run(
+                json!({
+                    "questions": [
+                        {"question": "Which team should handle this?", "options": ["billing", "shipping", "technical"]},
+                        {"question": "How urgent is this?", "type": "score", "options": ["can wait", "this week", "today", "right now"]},
+                        {"question": "Is the customer asking for money back?", "type": "yes_no"},
+                        {"question": "Which apply?", "type": "multi", "options": ["double charge", "late delivery", "broken item"]}
+                    ],
+                    "context": "I was charged twice for my order last week and nobody has replied. I want a refund."
+                }),
+                &ctx(),
+            )
+            .await;
+        eprintln!("{}", out.content);
+        assert!(!out.is_error, "{}", out.content);
+        let how = if kind == "gemini" {
+            "(Gemini Decisions API)"
+        } else {
+            "(System One at "
+        };
+        assert!(out.content.contains(how), "{}", out.content);
+        assert!(
+            out.content.contains("in 2 payloads of at most 3"),
             "{}",
             out.content
         );

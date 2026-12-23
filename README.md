@@ -135,8 +135,10 @@ Full documentation: **[djynnius.github.io/rocinante](https://djynnius.github.io/
   numbers and short answers in one request, up to 16 per payload (or your
   `[decisions] batch_size`). Decision models answer through TypeSafe's
   System One API and give their odds: a local decision GGUF (Julia-1, kev)
-  runs inside Rocinante's own llama.cpp with nothing to install, and
-  hosted jev, OpenJev or llama-server are reached over HTTP. Any chat model
+  runs inside Rocinante's own llama.cpp with nothing to install; hosted
+  jev, OpenJev, Ollama (clef, Nemotron Decision), NVIDIA's API or
+  llama-server are reached over HTTP; and Google's Gemini Decision 2 works
+  with just `GEMINI_API_KEY` set. Any chat model
   works too, with every answer checked against its question. Choose one
   with `[decisions] model`
 - **Crew pane**: `/collaborate` shows your persistent subagents — who is

@@ -6,6 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.0] — 2026-12-23
+
+Google's Gemini Decision 2 decides, and a decision model on Ollama works by
+its Ollama name.
+
+### Added
+- **Gemini Decision 2.** Google's decision model answers Rocinante's
+  decisions through the Gemini Decisions API: with `GEMINI_API_KEY` set,
+  `[decisions] model = "gemini/gemini-decision-2"` (or just
+  `gemini-decision-2`), no provider to add. Picked as a chat model, it
+  says it is a decision model.
+- **NVIDIA's decision API** (Nemotron 3.5 Decision) speaks System One:
+  the guide shows its `systemone` provider.
+
+### Fixed
+- **A decision model on Ollama** (`[decisions] model = "ollama/clef:cloud"`)
+  was asked as a chat model, and Ollama refused it with a 400. Rocinante
+  now asks Ollama whether the model decides and, if so, asks it on
+  Ollama's System One API.
+
 ## [1.11.0] — 2026-12-23
 
 Decisions: fred decides, and decision models answer, inside Rocinante or

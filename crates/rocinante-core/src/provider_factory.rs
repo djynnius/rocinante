@@ -84,6 +84,14 @@ pub fn resolve(config: &Config, alias: &str) -> Result<ResolvedModel, FactoryErr
             )),
             false,
         ),
+        ProviderConfig::Gemini { .. } if crate::systemone::is_gemini_decision(&model.model) => {
+            return Err(FactoryError::Setup(format!(
+                "`{}` is a decision model (Gemini Decisions API): it answers decisions, not \
+                 chat. Use it for decisions (`[decisions] model = \"{alias}\"`), and pick a chat \
+                 model here",
+                model.model
+            )));
+        }
         ProviderConfig::Gemini {
             base_url,
             api_key_env,

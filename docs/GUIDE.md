@@ -907,8 +907,8 @@ Two kinds of model can decide:
     so the answers are the same as llama-server gives.
   - **A System One API** is reached over HTTP. That's hosted jev at
     TypeSafe (set `TYPESAFE_API_KEY` and the `typesafe` provider switches
-    on), a self-hosted OpenJev, or any llama-server running a decision
-    model:
+    on), a self-hosted OpenJev, Ollama (clef, Nemotron 3.5 Decision),
+    NVIDIA's API, or any llama-server running a decision model:
 
     ```toml
     [providers.openjev]
@@ -920,7 +920,19 @@ Two kinds of model can decide:
     model = "openjev/jev-latest"
     ```
 
-  The API is retried on 429, 503 and 529 (overloaded), with backoff.
+    Ollama needs none of this: name its decision model like any Ollama
+    model (`model = "ollama/clef:cloud"`, or just `clef:cloud`). Rocinante
+    asks Ollama whether the model is a decision model and, if so, uses
+    Ollama's System One API (Ollama's chat refuses them). NVIDIA needs a
+    provider of its own, since the `nvidia` provider is for chat:
+    `base_url = "https://integrate.api.nvidia.com"`, `api_key_env =
+    "NVIDIA_API_KEY"`, and the model `nvidia/nemotron-3.5-decision-8b`.
+  - **Google's Gemini Decision 2** needs no provider of its own: with
+    `GEMINI_API_KEY` set, `model = "gemini/gemini-decision-2"` (or just
+    `gemini-decision-2`) goes to the Gemini Decisions API. Set as a chat
+    model, it says it is a decision model.
+
+  Every API is retried on 429, 503 and 529 (overloaded), with backoff.
 - **A chat model** of any kind: a local chat GGUF, an Ollama tag, a
   `[models]` alias or a cloud model. fred runs on it and answers each
   question with a reason.

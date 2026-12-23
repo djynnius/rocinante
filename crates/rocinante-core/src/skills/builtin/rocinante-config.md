@@ -1,6 +1,6 @@
 ---
 name: rocinante-config
-description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini, bedrock, xai/Grok, nvidia, systemone decision APIs such as TypeSafe jev and OpenJev), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the decision model ([decisions]: a decision GGUF, a System One model or a chat model, and questions per payload), the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud, reply voice, ElevenLabs voices, wake word). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
+description: "Create or update Rocinante's own config file (~/.rocinante/config.toml, TOML): add or change model aliases and num_ctx, local GGUF models (local_model_dir, the embedded llama.cpp), define providers (ollama, openai, anthropic, gemini, bedrock, xai/Grok, nvidia, systemone decision APIs such as TypeSafe jev, OpenJev, Ollama and NVIDIA), subagent profiles, permission allow/deny rules, skill directories, MCP servers, LSP servers, brainbox settings, context hygiene (summary model, tool-result pruning), scrutiny (critic model, answer review), concurrency (cloud_concurrency, num_parallel), the crew, the decision model ([decisions]: a decision GGUF, a System One model or a chat model, and questions per payload), the toolbox, and /talk voice ([voice]: speech model, pause length, replies read aloud, reply voice, ElevenLabs voices, wake word). Use when asked to change Rocinante configuration, add a model alias, set a context window, tune temperature, or wire up a provider, MCP server, or LSP server."
 ---
 
 # Rocinante configuration
@@ -219,17 +219,17 @@ max_idle = "30m"             # forms like 30m, 2h
 
 ```toml
 [decisions]
-model = "FILL_IN_MODEL"      # a decision GGUF (local/FILE_NAME_WITHOUT_.gguf, runs inside Rocinante), a System One model (typesafe/jev-latest), or any chat model
+model = "FILL_IN_MODEL"      # a decision GGUF (local/FILE_NAME_WITHOUT_.gguf, runs inside Rocinante), a System One model (typesafe/jev-latest), Google's gemini/gemini-decision-2, or any chat model
 batch_size = 16              # questions per payload; raise only if the user says their model handles more
 ```
 
-A decision model behind a System One API (OpenJev, or llama-server running a decision model). Hosted jev needs only `TYPESAFE_API_KEY` set: the `typesafe` provider switches on by itself.
+A decision model behind a System One API (OpenJev, Ollama, NVIDIA's API, or llama-server running a decision model). Hosted jev needs only `TYPESAFE_API_KEY` set: the `typesafe` provider switches on by itself. Google's Gemini Decision 2 needs no provider block either: with `GEMINI_API_KEY` set, use `model = "gemini/gemini-decision-2"`. Neither does a decision model on Ollama: `model = "ollama/clef:cloud"` works on the usual Ollama provider (Rocinante asks Ollama which models decide).
 
 ```toml
 [providers.FILL_IN_NAME]
 type = "systemone"
-base_url = "FILL_IN_URL"     # OpenJev: http://127.0.0.1:8000, llama-server: http://127.0.0.1:8080
-# api_key_env = "FILL_IN_VAR" # only when the server wants a key
+base_url = "FILL_IN_URL"     # OpenJev: http://127.0.0.1:8000, llama-server: http://127.0.0.1:8080, NVIDIA: https://integrate.api.nvidia.com
+# api_key_env = "FILL_IN_VAR" # only when the server wants a key (NVIDIA: NVIDIA_API_KEY)
 
 [decisions]
 model = "FILL_IN_NAME/jev-latest"

@@ -2,9 +2,11 @@
 //! forward pass each, in the request shape of TypeSafe's System One API
 //! (`POST /v1/systemone`). Two ways to reach one:
 //!
-//! * over HTTP: hosted jev at TypeSafe, a self-hosted OpenJev, or any
-//!   llama-server running a decision model — a `type = "systemone"`
-//!   provider;
+//! * over HTTP: hosted jev at TypeSafe, a self-hosted OpenJev, Ollama,
+//!   NVIDIA's API, or any llama-server running a decision model — a
+//!   `type = "systemone"` provider; or Google's Gemini Decisions API
+//!   (`gemini-decision-2`) on the Gemini provider, which asks the same
+//!   questions in a request of its own shape;
 //! * in-process: a local decision GGUF (Julia-1, kev, …) on the embedded
 //!   llama.cpp, nothing to install. A GGUF is a decision model when its
 //!   metadata has `<arch>.decision.type`.
@@ -20,13 +22,26 @@ use serde_json::Value;
 use crate::config::{Config, ProviderConfig};
 use crate::local_models;
 
+/// The request shape of a decision API. Both answer the same way
+/// (`{"answers": {id: …}}`, each with its odds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Api {
+    /// TypeSafe's System One: `POST …/v1/systemone`, a Bearer key.
+    SystemOne,
+    /// Google's Gemini Decisions API: `POST …/v1beta/decisions`, the key in
+    /// `x-goog-api-key`, the state as `input`, and a yes/no question's
+    /// descriptions as `true_description` and `false_description`.
+    Gemini,
+}
+
 /// Where a decision model's requests go.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Backend {
-    /// A System One endpoint.
+    /// A decision API over HTTP.
     Http {
         provider: String,
-        /// The full `…/v1/systemone` URL.
+        api: Api,
+        /// The full endpoint URL (`…/v1/systemone`, `…/v1beta/decisions`).
         url: String,
         key_env: Option<String>,
         model: String,
@@ -82,13 +97,22 @@ pub enum WireKind {
 /// The request as JSON text, keys in the order given: a decision model
 /// reads the options in that order, and the order changes its answers (a
 /// JSON map would sort them).
-pub fn request_json(model: Option<&str>, state: &str, questions: &[WireQuestion]) -> String {
+pub fn request_json(
+    api: Api,
+    model: Option<&str>,
+    state: &str,
+    questions: &[WireQuestion],
+) -> String {
     let s = |v: &str| Value::String(v.to_string()).to_string();
+    let gemini = api == Api::Gemini;
+    // an option with no description
+    let none = if gemini { "\"\"" } else { "null" };
     let mut out = String::from("{");
     if let Some(model) = model {
         out.push_str(&format!("\"model\":{},", s(model)));
     }
-    out.push_str(&format!("\"state\":{},\"questions\":{{", s(state)));
+    let state_key = if gemini { "input" } else { "state" };
+    out.push_str(&format!("\"{state_key}\":{},\"questions\":{{", s(state)));
     for (i, q) in questions.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -100,7 +124,7 @@ pub fn request_json(model: Option<&str>, state: &str, questions: &[WireQuestion]
                     ",\"criteria\":{{{}}}",
                     options
                         .iter()
-                        .map(|o| format!("{}:null", s(o)))
+                        .map(|o| format!("{}:{none}", s(o)))
                         .collect::<Vec<_>>()
                         .join(",")
                 ),
@@ -113,6 +137,14 @@ pub fn request_json(model: Option<&str>, state: &str, questions: &[WireQuestion]
                 ),
             ),
             WireKind::Noul(None) => ("noul", String::new()),
+            WireKind::Noul(Some((yes, no))) if gemini => (
+                "noul",
+                format!(
+                    ",\"criteria\":{{\"true_description\":{},\"false_description\":{}}}",
+                    s(yes),
+                    s(no)
+                ),
+            ),
             WireKind::Noul(Some((yes, no))) => (
                 "noul",
                 format!(",\"criteria\":{{\"false\":{},\"true\":{}}}", s(no), s(yes)),
@@ -159,8 +191,20 @@ impl Backend {
                     ..
                 }) => Ok(Some(Backend::Http {
                     provider: m.provider.clone(),
+                    api: Api::SystemOne,
                     url: endpoint(base_url),
                     key_env: api_key_env.clone(),
+                    model: m.model.clone(),
+                })),
+                Some(ProviderConfig::Gemini {
+                    base_url,
+                    api_key_env,
+                    ..
+                }) if is_gemini_decision(&m.model) => Ok(Some(Backend::Http {
+                    provider: m.provider.clone(),
+                    api: Api::Gemini,
+                    url: gemini_endpoint(base_url),
+                    key_env: Some(api_key_env.clone()),
                     model: m.model.clone(),
                 })),
                 Some(ProviderConfig::Llamacpp {
@@ -181,6 +225,10 @@ impl Backend {
         let lower = name.to_ascii_lowercase();
         if lower.starts_with("jev") || lower.starts_with("openjev") {
             return jev(config, name).map(Some);
+        }
+        // `gemini-decision-2`: Google's, on the Gemini provider.
+        if is_gemini_decision(name) {
+            return gemini(config, name).map(Some);
         }
         // A local file or a model in the folder: a decision model if its
         // metadata says so.
@@ -205,9 +253,41 @@ impl Backend {
         }
     }
 
+    /// [`Backend::for_model`], and a model on an Ollama provider that
+    /// Ollama says is a decision model (`/api/show` capabilities include
+    /// `decision`: clef, Nemotron 3.5 Decision, …): Ollama answers those on
+    /// its System One API, and refuses them on chat.
+    pub async fn find(config: &Config, name: &str) -> Result<Option<Backend>, String> {
+        if let Some(found) = Backend::for_model(config, name)? {
+            return Ok(Some(found));
+        }
+        let Some(m) = config.resolve_model(name.trim()) else {
+            return Ok(None);
+        };
+        let Some(ProviderConfig::Ollama { base_url, .. }) = config.providers.get(&m.provider)
+        else {
+            return Ok(None);
+        };
+        if !ollama_decides(base_url, &m.model).await {
+            return Ok(None);
+        }
+        Ok(Some(Backend::Http {
+            provider: m.provider.clone(),
+            api: Api::SystemOne,
+            url: endpoint(base_url),
+            key_env: None,
+            model: m.model.clone(),
+        }))
+    }
+
     /// For the report header: the model and how it runs.
     pub fn label(&self) -> String {
         match self {
+            Backend::Http {
+                api: Api::Gemini,
+                model,
+                ..
+            } => format!("{model} (Gemini Decisions API)"),
             Backend::Http { url, model, .. } => {
                 let host = url
                     .split("://")
@@ -223,11 +303,12 @@ impl Backend {
         }
     }
 
-    /// Send one System One request; the answer is the response body
-    /// (`{"answers": {id: ...}, "usage": {...}}`).
+    /// Send one request; the answer is the response body (`{"answers":
+    /// {id: ...}, "usage": {...}}`).
     pub async fn ask(&self, state: &str, questions: &[WireQuestion]) -> Result<Value, AskError> {
         match self {
             Backend::Http {
+                api,
                 url,
                 key_env,
                 model,
@@ -240,8 +321,8 @@ impl Backend {
                     ),
                     None => None,
                 };
-                let body = request_json(Some(model), state, questions);
-                post(url, key.as_deref(), body).await
+                let body = request_json(*api, Some(model), state, questions);
+                post(*api, url, key.as_deref(), body).await
             }
             Backend::Local {
                 path,
@@ -249,11 +330,98 @@ impl Backend {
                 gpu_layers,
                 ..
             } => {
-                let body = request_json(None, state, questions);
+                let body = request_json(Api::SystemOne, None, state, questions);
                 ask_local(path, *threads, *gpu_layers, &body).await
             }
         }
     }
+}
+
+/// Google's decision models (`gemini-decision-1`, `gemini-decision-2`):
+/// they answer decisions, not chat.
+pub fn is_gemini_decision(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.strip_prefix("models/")
+        .unwrap_or(&m)
+        .starts_with("gemini-decision")
+}
+
+/// A bare Gemini decision model name, on the Gemini provider.
+fn gemini(config: &Config, name: &str) -> Result<Backend, String> {
+    let found: Vec<(&String, &String, &String)> = config
+        .providers
+        .iter()
+        .filter_map(|(n, p)| match p {
+            ProviderConfig::Gemini {
+                base_url,
+                api_key_env,
+                ..
+            } => Some((n, base_url, api_key_env)),
+            _ => None,
+        })
+        .collect();
+    let pick = match found.as_slice() {
+        [one] => Some(*one),
+        many => many
+            .iter()
+            .find(|(n, _, _)| n.as_str() == "gemini")
+            .copied(),
+    };
+    match pick {
+        Some((provider, base_url, key_env)) => Ok(Backend::Http {
+            provider: provider.clone(),
+            api: Api::Gemini,
+            url: gemini_endpoint(base_url),
+            key_env: Some(key_env.clone()),
+            model: name.trim().to_string(),
+        }),
+        None if found.is_empty() => Err(match config.keyless_providers.get("gemini") {
+            Some(why) => format!("`{name}` is Google's decision model, and {why}"),
+            None => format!(
+                "`{name}` is Google's decision model, and no Gemini provider is set up: set \
+                 GEMINI_API_KEY"
+            ),
+        }),
+        None => Err(format!(
+            "several Gemini providers are set up ({}): name one, e.g. `{}/{name}`",
+            found
+                .iter()
+                .map(|(n, _, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            found[0].0
+        )),
+    }
+}
+
+/// Whether Ollama at `base_url` lists `model` as a decision model. No
+/// answer (Ollama down, an unknown model) is no: the model is asked as a
+/// chat model, which says what is wrong.
+async fn ollama_decides(base_url: &str, model: &str) -> bool {
+    let base = base_url.trim().trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client
+        .post(format!("{base}/api/show"))
+        .json(&serde_json::json!({ "model": model }))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<Value>().await.ok().is_some_and(|v| {
+        v["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c == "decision"))
+    })
 }
 
 /// A local file as a decision model, or `None` for a chat GGUF.
@@ -298,6 +466,7 @@ fn jev(config: &Config, name: &str) -> Result<Backend, String> {
     match providers.as_slice() {
         [(provider, base_url, key_env)] => Ok(Backend::Http {
             provider: (*provider).clone(),
+            api: Api::SystemOne,
             url: endpoint(base_url),
             key_env: (*key_env).clone(),
             model,
@@ -330,6 +499,18 @@ pub fn endpoint(base_url: &str) -> String {
     }
 }
 
+/// The Gemini Decisions endpoint from the Gemini provider's base URL.
+pub fn gemini_endpoint(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/v1beta/decisions") {
+        base.to_string()
+    } else if base.ends_with("/v1beta") {
+        format!("{base}/decisions")
+    } else {
+        format!("{base}/v1beta/decisions")
+    }
+}
+
 /// The decision family a GGUF's metadata names (`<arch>.decision.type`),
 /// `None` for any other model or a file that isn't a readable GGUF.
 pub fn decision_family(path: &Path) -> Option<String> {
@@ -344,7 +525,7 @@ pub fn decision_family(path: &Path) -> Option<String> {
     }
 }
 
-async fn post(url: &str, key: Option<&str>, body: String) -> Result<Value, AskError> {
+async fn post(api: Api, url: &str, key: Option<&str>, body: String) -> Result<Value, AskError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .build()
@@ -355,9 +536,11 @@ async fn post(url: &str, key: Option<&str>, body: String) -> Result<Value, AskEr
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.clone());
-        if let Some(key) = key {
-            req = req.bearer_auth(key);
-        }
+        req = match (key, api) {
+            (Some(key), Api::Gemini) => req.header("x-goog-api-key", key),
+            (Some(key), Api::SystemOne) => req.bearer_auth(key),
+            (None, _) => req,
+        };
         let resp = req
             .send()
             .await
@@ -386,6 +569,9 @@ async fn post(url: &str, key: Option<&str>, body: String) -> Result<Value, AskEr
         return Err(match status {
             400 | 413 | 415 | 422 => AskError::Rejected(format!("{status}: {message}")),
             401 | 403 => AskError::Failed(format!("the API key was refused ({status}): {message}")),
+            404 if api == Api::Gemini => {
+                AskError::Failed(format!("404: {message} — is the model name right?"))
+            }
             404 => AskError::Failed(format!(
                 "{url} has no System One API (404): {message} — is the provider's base_url right?"
             )),
@@ -479,6 +665,7 @@ mod tests {
             instructions: format!("say \"{id}\""),
         };
         let text = request_json(
+            Api::SystemOne,
             Some("jev-latest"),
             "the state",
             &[
@@ -496,7 +683,51 @@ mod tests {
             r#"{"model":"jev-latest","state":"the state","questions":{"q2":{"type":"choice","instructions":"say \"q2\"","criteria":{"zebra":null,"apple":null}},"q1":{"type":"score","instructions":"say \"q1\"","criteria":["low","high"]},"q3":{"type":"noul","instructions":"say \"q3\""},"q4":{"type":"noul","instructions":"say \"q4\"","criteria":{"false":"it does not","true":"it applies"}}}}"#
         );
         assert!(serde_json::from_str::<Value>(&text).is_ok());
-        assert!(!request_json(None, "", &[]).contains("model"));
+        assert!(!request_json(Api::SystemOne, None, "", &[]).contains("model"));
+    }
+
+    #[test]
+    fn a_gemini_request_has_the_state_as_input() {
+        let q = |id: &str, kind| WireQuestion {
+            id: id.into(),
+            kind,
+            instructions: id.into(),
+        };
+        let text = request_json(
+            Api::Gemini,
+            Some("gemini-decision-2"),
+            "the state",
+            &[
+                q("q1", WireKind::Choice(vec!["zebra".into(), "apple".into()])),
+                q("q2", WireKind::Score(vec!["low".into(), "high".into()])),
+                q("q3", WireKind::Noul(None)),
+                q(
+                    "q4",
+                    WireKind::Noul(Some(("it applies".into(), "it does not".into()))),
+                ),
+            ],
+        );
+        assert_eq!(
+            text,
+            r#"{"model":"gemini-decision-2","input":"the state","questions":{"q1":{"type":"choice","instructions":"q1","criteria":{"zebra":"","apple":""}},"q2":{"type":"score","instructions":"q2","criteria":["low","high"]},"q3":{"type":"noul","instructions":"q3"},"q4":{"type":"noul","instructions":"q4","criteria":{"true_description":"it applies","false_description":"it does not"}}}}"#
+        );
+        assert!(serde_json::from_str::<Value>(&text).is_ok());
+    }
+
+    #[test]
+    fn the_gemini_endpoint_is_found_from_any_base_url() {
+        for base in [
+            "https://generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com/",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+        ] {
+            assert_eq!(
+                gemini_endpoint(base),
+                "https://generativelanguage.googleapis.com/v1beta/decisions",
+                "{base}"
+            );
+        }
     }
 
     #[test]
@@ -519,9 +750,12 @@ mod tests {
     fn base() -> Config {
         let none = Path::new("/nonexistent/rcn.toml");
         let mut config = crate::config::load_from(none, none).unwrap();
-        config
-            .providers
-            .retain(|_, p| !matches!(p, ProviderConfig::Systemone { .. }));
+        config.providers.retain(|_, p| {
+            !matches!(
+                p,
+                ProviderConfig::Systemone { .. } | ProviderConfig::Gemini { .. }
+            )
+        });
         config.keyless_providers.clear();
         config.models.clear();
         config.defaults.local_model_dir = None;
@@ -534,6 +768,46 @@ mod tests {
             api_key_env: key.map(str::to_string),
             concurrency: 4,
         }
+    }
+
+    fn gemini_provider() -> ProviderConfig {
+        ProviderConfig::Gemini {
+            base_url: "https://generativelanguage.googleapis.com".into(),
+            api_key_env: "GEMINI_API_KEY".into(),
+            concurrency: 4,
+        }
+    }
+
+    #[test]
+    fn a_gemini_decision_model_goes_to_the_gemini_decisions_api() {
+        let mut config = base();
+        config.providers.insert("gemini".into(), gemini_provider());
+        let want = Backend::Http {
+            provider: "gemini".into(),
+            api: Api::Gemini,
+            url: "https://generativelanguage.googleapis.com/v1beta/decisions".into(),
+            key_env: Some("GEMINI_API_KEY".into()),
+            model: "gemini-decision-2".into(),
+        };
+        for name in ["gemini/gemini-decision-2", "gemini-decision-2"] {
+            assert_eq!(
+                Backend::for_model(&config, name),
+                Ok(Some(want.clone())),
+                "{name}"
+            );
+        }
+        assert_eq!(want.label(), "gemini-decision-2 (Gemini Decisions API)");
+        // Gemini's chat models are chat models
+        assert_eq!(
+            Backend::for_model(&config, "gemini/gemini-3.1-flash-lite"),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn gemini_decision_without_a_gemini_provider_says_how_to_get_one() {
+        let err = Backend::for_model(&base(), "gemini-decision-2").unwrap_err();
+        assert!(err.contains("GEMINI_API_KEY"), "{err}");
     }
 
     #[test]
@@ -555,6 +829,7 @@ mod tests {
         );
         let want = Backend::Http {
             provider: "openjev".into(),
+            api: Api::SystemOne,
             url: "http://127.0.0.1:8000/v1/systemone".into(),
             key_env: Some("OPENJEV_API_KEY".into()),
             model: "jev-latest".into(),

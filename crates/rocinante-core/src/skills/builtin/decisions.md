@@ -1,6 +1,6 @@
 ---
 name: decisions
-description: "Make decisions through fred, Rocinante's decider, with the `decide` tool: any mix of multiple-choice, pick-several, score (a level on a scale), true/false, yes/no, number and short-answer questions in one call, on the decision model the user configured: a native decision model (a local decision GGUF such as Julia-1 or kev, run inside Rocinante, or a System One API such as TypeSafe's jev or OpenJev) or any chat model. Use whenever the user asks Rocinante to make, take or help with decisions: choose between options, pick one or several, rate or score something, answer yes/no or true/false questions, set a value, or says decide, choose, pick, rate, or which should I."
+description: "Make decisions through fred, Rocinante's decider, with the `decide` tool: any mix of multiple-choice, pick-several, score (a level on a scale), true/false, yes/no, number and short-answer questions in one call, on the decision model the user configured: a native decision model (a local decision GGUF such as Julia-1 or kev, run inside Rocinante, a System One API such as TypeSafe's jev, OpenJev, Ollama or NVIDIA's, or Google's Gemini Decision 2) or any chat model. Use whenever the user asks Rocinante to make, take or help with decisions: choose between options, pick one or several, rate or score something, answer yes/no or true/false questions, set a value, or says decide, choose, pick, rate, or which should I."
 ---
 
 # Decisions
