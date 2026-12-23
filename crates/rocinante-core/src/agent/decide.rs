@@ -1936,11 +1936,12 @@ mod tests {
     #[tokio::test]
     async fn gemini_decision_2_answers_on_the_gemini_decisions_api() {
         let (url, bodies) = spawn_systemone(Mock::Gemini).await;
-        // HOME stands in for the key: any variable that is set
+        // PATH stands in for the key: a variable every system sets (not HOME:
+        // Windows has none)
         let (decide, fred, _dir) = fred_answering(
             &format!(
                 "[providers.gemini]\ntype = \"gemini\"\nbase_url = \"{url}\"\n\
-                 api_key_env = \"HOME\"\n\n[decisions]\nmodel = \"gemini/gemini-decision-2\"\n"
+                 api_key_env = \"PATH\"\n\n[decisions]\nmodel = \"gemini/gemini-decision-2\"\n"
             ),
             &[],
         );
