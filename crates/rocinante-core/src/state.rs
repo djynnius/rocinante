@@ -1,6 +1,7 @@
 //! Global runtime state: `~/.rocinante/state.toml`: the last model chosen, so
-//! the next launch starts on it without re-prompting, and whether Ollama
-//! Cloud ever rejected a request for concurrency. Never stores secrets.
+//! the next launch starts on it without re-prompting, the models used before
+//! it (so `/model` offers them again), and whether Ollama Cloud ever rejected
+//! a request for concurrency. Never stores secrets.
 
 use std::path::{Path, PathBuf};
 
@@ -8,16 +9,37 @@ use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "state.toml";
 
+/// How many models [`State::recent_models`] keeps.
+pub const RECENT_MODELS: usize = 10;
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct State {
     /// Model name (alias, `provider/model`, or bare tag) last selected — the
     /// default for the next launch. `None` until the user picks one.
     #[serde(default)]
     pub last_model: Option<String>,
+    /// The models chosen before, newest first (at most [`RECENT_MODELS`]).
+    /// `/model` offers those that are neither an alias nor an Ollama model:
+    /// an NVIDIA model picked at the first launch, a `provider/model` typed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_models: Vec<String>,
     /// Ollama Cloud rejected a request for concurrency (HTTP 429) in some
     /// session: the startup notice then suggests raising `cloud_concurrency`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloud_429_seen: bool,
+}
+
+impl State {
+    /// The last model, then the ones before it, each once.
+    pub fn used_models(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for m in self.last_model.iter().chain(&self.recent_models) {
+            if !m.trim().is_empty() && !out.contains(m) {
+                out.push(m.clone());
+            }
+        }
+        out
+    }
 }
 
 /// `~/.rocinante/state.toml`, or `None` if the home directory is unknown.
@@ -60,10 +82,17 @@ pub fn save_last_model(name: &str) {
 }
 
 /// Save to a specific path (test seam; also used by [`save_last_model`]).
-/// Other fields already in the file are preserved.
+/// Other fields already in the file are preserved; the model goes to the
+/// front of the recent ones (a state file from before they were kept starts
+/// them with its last model).
 pub fn save_to(path: &Path, name: &str) -> std::io::Result<()> {
     let mut state = load_from(path);
+    let mut recent = state.used_models();
+    recent.retain(|m| m != name);
+    recent.insert(0, name.to_string());
+    recent.truncate(RECENT_MODELS);
     state.last_model = Some(name.to_string());
+    state.recent_models = recent;
     write_state(path, &state)
 }
 
@@ -89,6 +118,10 @@ fn write_state(path: &Path, state: &State) -> std::io::Result<()> {
     let mut content = String::new();
     if let Some(model) = &state.last_model {
         content.push_str(&format!("last_model = {}\n", toml_string(model)));
+    }
+    if !state.recent_models.is_empty() {
+        let list: Vec<String> = state.recent_models.iter().map(|m| toml_string(m)).collect();
+        content.push_str(&format!("recent_models = [{}]\n", list.join(", ")));
     }
     if state.cloud_429_seen {
         content.push_str("cloud_429_seen = true\n");
@@ -155,6 +188,7 @@ mod tests {
             &p,
             &State {
                 last_model: None,
+                recent_models: Vec::new(),
                 cloud_429_seen: true,
             },
         )
@@ -163,6 +197,37 @@ mod tests {
         let state = load_from(&p);
         assert!(state.cloud_429_seen);
         assert_eq!(state.last_model.as_deref(), Some("kimi-k3:cloud"));
+    }
+
+    #[test]
+    fn the_models_used_before_are_kept_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("state.toml");
+        // A state file from before recent models were kept.
+        std::fs::write(
+            &p,
+            "last_model = \"nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b\"\n",
+        )
+        .unwrap();
+        save_to(&p, "qwen").unwrap();
+        save_to(&p, "anthropic/claude-opus-4-8").unwrap();
+        save_to(&p, "qwen").unwrap();
+        let state = load_from(&p);
+        assert_eq!(state.last_model.as_deref(), Some("qwen"));
+        assert_eq!(
+            state.used_models(),
+            [
+                "qwen",
+                "anthropic/claude-opus-4-8",
+                "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+            ]
+        );
+        for i in 0..20 {
+            save_to(&p, &format!("m{i}")).unwrap();
+        }
+        let state = load_from(&p);
+        assert_eq!(state.recent_models.len(), RECENT_MODELS);
+        assert_eq!(state.recent_models[0], "m19");
     }
 
     #[test]

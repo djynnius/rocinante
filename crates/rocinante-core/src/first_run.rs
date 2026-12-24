@@ -11,7 +11,12 @@
 //! Without Ollama but with `NVIDIA_API_KEY` set, the first launch asks
 //! first for one of NVIDIA's hosted models (Nemotron by default, free to try
 //! at build.nvidia.com), checks that it answers, and asks again if it
-//! doesn't. The model files stay one key away.
+//! doesn't. The model files stay one key away. Enter alone takes the
+//! built-in `nemotron` alias, which a release moves when NVIDIA retires its
+//! model.
+//!
+//! A remembered model NVIDIA no longer has counts as no choice: the picker
+//! asks again and says why ([`gone_model`]).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -28,6 +33,17 @@ pub const NVIDIA_BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
 
 /// The NVIDIA model the first launch suggests: Enter alone takes it.
 pub const NVIDIA_DEFAULT_MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+
+/// The built-in alias for [`NVIDIA_DEFAULT_MODEL`] while NVIDIA's provider
+/// is on. It lives in the program, not the config file, so a release can
+/// point it at a new model when NVIDIA retires this one; a `[models]` entry
+/// of the same name wins.
+pub const NVIDIA_ALIAS: &str = "nemotron";
+
+/// How long the startup check waits for NVIDIA's model list, and then for
+/// its answer to a model missing from it.
+const GONE_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+const GONE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// NVIDIA model IDs are `publisher/model`; a bare name is NVIDIA's own.
 const NVIDIA_PUBLISHER: &str = "nvidia";
@@ -83,6 +99,9 @@ pub struct Choices {
     /// Ollama unusable and NVIDIA's provider is on (its key is set): the
     /// provider's name. The picker asks for an NVIDIA model first.
     pub nvidia: Option<String>,
+    /// Why the picker is asked although a model was remembered (it is gone),
+    /// shown first.
+    pub note: Option<String>,
 }
 
 impl Choices {
@@ -119,15 +138,29 @@ impl Choices {
         self.nvidia.as_ref()?;
         let why = self.ollama_problem().unwrap_or_default();
         Some(format!(
-            "{why} Your NVIDIA_API_KEY is set, so Rocinante can run on one of NVIDIA's hosted \
+            "{}{why} Your NVIDIA_API_KEY is set, so Rocinante can run on one of NVIDIA's hosted \
              models instead. Type the NVIDIA model to use, or press Enter for \
-             {NVIDIA_DEFAULT_MODEL}."
+             {NVIDIA_DEFAULT_MODEL}.",
+            self.note_prefix()
         ))
+    }
+
+    /// The note, as the start of a banner.
+    fn note_prefix(&self) -> String {
+        self.note
+            .as_deref()
+            .map(|n| format!("{n}. "))
+            .unwrap_or_default()
     }
 
     /// The line above the list saying why it shows what it shows.
     pub fn banner(&self) -> Option<String> {
-        let why = self.ollama_problem()?;
+        let Some(why) = self.ollama_problem() else {
+            return self
+                .note
+                .as_ref()
+                .map(|_| format!("{}Pick another:", self.note_prefix()));
+        };
         let what = if !EMBEDDED_LLAMA {
             " Start Ollama and run rocinante again, or type provider/model.".to_string()
         } else if let (false, Some(dir)) = (self.models.is_empty(), &self.local_dir) {
@@ -138,7 +171,7 @@ impl Choices {
         } else {
             " Models that don't need it:".to_string()
         };
-        Some(format!("{why}{what}"))
+        Some(format!("{}{why}{what}", self.note_prefix()))
     }
 }
 
@@ -149,9 +182,12 @@ pub async fn choices(config: &Config) -> Choices {
         ProviderConfig::Ollama { base_url, .. } => Some(base_url.clone()),
         _ => None,
     });
-    let catalog = tokio::time::timeout(DISCOVERY_TIMEOUT, provider_factory::catalog(config))
-        .await
-        .ok();
+    let catalog = tokio::time::timeout(
+        DISCOVERY_TIMEOUT,
+        provider_factory::catalog_with(config, &[]),
+    )
+    .await
+    .ok();
     if let Some(catalog) = &catalog
         && catalog.ollama_reachable
         && !catalog.entries.is_empty()
@@ -163,6 +199,7 @@ pub async fn choices(config: &Config) -> Choices {
             local_dir: None,
             ollama_url,
             nvidia: None,
+            note: None,
         };
     }
     let source = match &catalog {
@@ -203,6 +240,7 @@ pub async fn choices(config: &Config) -> Choices {
         local_dir,
         ollama_url,
         nvidia: nvidia_provider(config),
+        note: None,
     }
 }
 
@@ -253,11 +291,47 @@ pub fn nvidia_model_ref(provider: &str, typed: &str) -> String {
     }
 }
 
+/// The model to start on for an answer at the NVIDIA question: Enter alone
+/// takes the built-in [`NVIDIA_ALIAS`] (remembered by that name, so it
+/// follows the model a later release names), else [`nvidia_model_ref`].
+pub fn nvidia_choice(config: &Config, provider: &str, typed: &str) -> String {
+    let builtin = config
+        .models
+        .get(NVIDIA_ALIAS)
+        .is_some_and(|m| m.provider == provider && m.model == NVIDIA_DEFAULT_MODEL);
+    if typed.trim().trim_matches('/').is_empty() && builtin {
+        NVIDIA_ALIAS.to_string()
+    } else {
+        nvidia_model_ref(provider, typed)
+    }
+}
+
+/// NVIDIA's own ID for a model reference, for "connecting to …".
+pub fn nvidia_shown(config: &Config, model: &str) -> String {
+    config
+        .resolve_model(model)
+        .map(|m| m.model)
+        .unwrap_or_else(|| model.to_string())
+}
+
 /// Send `model` (a `provider/publisher/model` reference) one tiny request,
 /// to be sure it answers before Rocinante starts on it. The error says why
 /// in words a person can act on.
 pub async fn check_nvidia_model(config: &Config, model: &str) -> Result<(), String> {
     let resolved = provider_factory::resolve(config, model).map_err(|e| e.to_string())?;
+    let id = resolved.model.model.clone();
+    match tokio::time::timeout(NVIDIA_CHECK_TIMEOUT, ask_once(resolved)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(explain_nvidia_error(&e, &id)),
+        Err(_) => Err(format!(
+            "`{id}` didn't answer within {}s",
+            NVIDIA_CHECK_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// One tiny request to a model; done at the first sign of an answer.
+async fn ask_once(resolved: provider_factory::ResolvedModel) -> Result<(), ProviderError> {
     let id = resolved.model.model.clone();
     let req = ChatRequest {
         model: id.clone(),
@@ -270,27 +344,84 @@ pub async fn check_nvidia_model(config: &Config, model: &str) -> Result<(), Stri
         },
         format: None,
     };
-    let attempt = async {
-        let mut stream = resolved.provider.chat(req).await?;
-        // The first sign of an answer is enough.
-        while let Some(delta) = stream.next().await {
-            if matches!(
-                delta?,
-                ChatDelta::Text(_) | ChatDelta::Thinking(_) | ChatDelta::Done(_)
-            ) {
-                break;
-            }
+    let mut stream = resolved.provider.chat(req).await?;
+    // The first sign of an answer is enough.
+    while let Some(delta) = stream.next().await {
+        if matches!(
+            delta?,
+            ChatDelta::Text(_) | ChatDelta::Thinking(_) | ChatDelta::Done(_)
+        ) {
+            break;
         }
-        Ok::<(), ProviderError>(())
-    };
-    match tokio::time::timeout(NVIDIA_CHECK_TIMEOUT, attempt).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(explain_nvidia_error(&e, &id)),
-        Err(_) => Err(format!(
-            "`{id}` didn't answer within {}s",
-            NVIDIA_CHECK_TIMEOUT.as_secs()
-        )),
     }
+    Ok(())
+}
+
+/// Why a remembered model can't be started on any more: NVIDIA no longer
+/// has it. Only NVIDIA is asked (its catalog changes often, and listing it
+/// costs nothing). A model missing from NVIDIA's list is then asked once,
+/// and only NVIDIA's "no such model" (404) counts: the list may not hold
+/// every model a key can use, and a slow, busy or unreachable NVIDIA is no
+/// reason to drop a model. `None`: start on it.
+pub async fn gone_model(config: &Config, name: &str) -> Option<String> {
+    let m = config.resolve_model(name.trim())?;
+    let ProviderConfig::Openai {
+        base_url,
+        api_key_env,
+        ..
+    } = config.providers.get(&m.provider)?
+    else {
+        return None;
+    };
+    if !base_url.contains("integrate.api.nvidia.com") {
+        return None;
+    }
+    gone_from(config, name, base_url, api_key_env, &m.model).await
+}
+
+/// [`gone_model`] for a provider at `base_url` (any address: a test seam).
+async fn gone_from(
+    config: &Config,
+    name: &str,
+    base_url: &str,
+    key_env: &str,
+    id: &str,
+) -> Option<String> {
+    let listed = list_models(base_url, key_env).await?;
+    if listed.iter().any(|l| l.eq_ignore_ascii_case(id)) {
+        return None;
+    }
+    let resolved = provider_factory::resolve(config, name).ok()?;
+    match tokio::time::timeout(GONE_PROBE_TIMEOUT, ask_once(resolved)).await {
+        Ok(Err(ProviderError::Api { status: 404, .. })) => Some(format!(
+            "NVIDIA no longer has `{id}`, the model Rocinante last ran on"
+        )),
+        _ => None,
+    }
+}
+
+/// The model IDs an OpenAI-style API lists at `GET {base_url}/models`, or
+/// `None` when it doesn't answer with any.
+async fn list_models(base_url: &str, key_env: &str) -> Option<Vec<String>> {
+    let client = reqwest::Client::builder()
+        .timeout(GONE_LIST_TIMEOUT)
+        .build()
+        .ok()?;
+    let mut req = client.get(format!("{}/models", base_url.trim_end_matches('/')));
+    if let Ok(key) = std::env::var(key_env) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let ids: Vec<String> = body["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect();
+    (!ids.is_empty()).then_some(ids)
 }
 
 fn explain_nvidia_error(e: &ProviderError, id: &str) -> String {
@@ -656,6 +787,164 @@ mod tests {
         assert!(why.contains("nemotron-no-such-model-xyz"), "{why}");
     }
 
+    /// A stand-in for NVIDIA: `GET /v1/models` lists `listed-model` (or
+    /// fails, with `list_fails`); chat says 404 for `old-model`, 429 for
+    /// `busy-model`, and answers for any other model. Returns the base URL.
+    async fn fake_nvidia(list_fails: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let head_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() - head_end < length {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    let json = "application/json";
+                    let (status, kind, reply) = if head.starts_with("get /v1/models ") {
+                        if list_fails {
+                            ("503 Service Unavailable", json, "{}".to_string())
+                        } else {
+                            let list = r#"{"object":"list","data":[{"id":"nvidia/listed-model","object":"model"}]}"#;
+                            ("200 OK", json, list.to_string())
+                        }
+                    } else if body.contains("nvidia/old-model") {
+                        let gone =
+                            r#"{"status":404,"title":"Not Found","detail":"Function not found"}"#;
+                        ("404 Not Found", json, gone.to_string())
+                    } else if body.contains("nvidia/busy-model") {
+                        (
+                            "429 Too Many Requests",
+                            json,
+                            r#"{"detail":"slow down"}"#.to_string(),
+                        )
+                    } else {
+                        let chunk = r#"{"id":"x","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ready"},"finish_reason":null}]}"#;
+                        (
+                            "200 OK",
+                            "text/event-stream",
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// Only NVIDIA saying "no such model" makes a remembered model gone:
+    /// not a model missing from its list that still answers, a busy
+    /// NVIDIA, or a list that doesn't load.
+    #[tokio::test]
+    async fn a_remembered_model_is_gone_only_when_nvidia_says_so() {
+        for list_fails in [false, true] {
+            let base = fake_nvidia(list_fails).await;
+            let mut cfg = config();
+            cfg.providers.insert(
+                "nv".into(),
+                ProviderConfig::Openai {
+                    base_url: base.clone(),
+                    api_key_env: "PATH".into(),
+                    concurrency: 4,
+                },
+            );
+            let gone = |model: &'static str| {
+                let (cfg, base) = (cfg.clone(), base.clone());
+                async move {
+                    let name = format!("nv/{model}");
+                    gone_from(&cfg, &name, &base, "PATH", model).await
+                }
+            };
+            assert_eq!(gone("nvidia/listed-model").await, None);
+            assert_eq!(gone("nvidia/unlisted-model").await, None);
+            assert_eq!(gone("nvidia/busy-model").await, None);
+            let why = gone("nvidia/old-model").await;
+            if list_fails {
+                assert_eq!(why, None, "no list: start on it");
+            } else {
+                let why = why.unwrap();
+                assert!(
+                    why.contains("NVIDIA no longer has `nvidia/old-model`"),
+                    "{why}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_nvidia_s_models_are_checked() {
+        let base = fake_nvidia(false).await;
+        let mut cfg = config();
+        cfg.providers.insert(
+            "nv".into(),
+            ProviderConfig::Openai {
+                base_url: base,
+                api_key_env: "PATH".into(),
+                concurrency: 4,
+            },
+        );
+        // Not at NVIDIA's address: never asked, though it would say 404.
+        assert_eq!(gone_model(&cfg, "nv/nvidia/old-model").await, None);
+        assert_eq!(gone_model(&cfg, "no-such-provider/model").await, None);
+    }
+
+    #[test]
+    fn the_picker_says_why_a_remembered_model_was_passed_over() {
+        let mut c = Choices {
+            source: Source::Ollama,
+            models: vec![],
+            providers: vec![],
+            local_dir: None,
+            ollama_url: None,
+            nvidia: None,
+            note: None,
+        };
+        assert_eq!(c.banner(), None);
+        c.note =
+            Some("NVIDIA no longer has `nvidia/old-model`, the model Rocinante last ran on".into());
+        assert_eq!(
+            c.banner().as_deref(),
+            Some(
+                "NVIDIA no longer has `nvidia/old-model`, the model Rocinante last ran on. Pick another:"
+            )
+        );
+        c.source = Source::OllamaDown;
+        c.nvidia = Some("nvidia".into());
+        let banner = c.nvidia_banner().unwrap();
+        assert!(
+            banner.starts_with("NVIDIA no longer has `nvidia/old-model`, the model Rocinante last ran on. Ollama isn't running."),
+            "{banner}"
+        );
+    }
+
     #[test]
     fn nvidia_errors_say_what_to_do() {
         let id = "nvidia/nemotron-x";
@@ -684,6 +973,9 @@ mod tests {
             ProviderConfig::ollama("http://127.0.0.1:9"),
         );
         cfg.defaults.local_model_dir = Some(dir.path().display().to_string());
+        // Only the aliases set here: not those the environment brings
+        // (NVIDIA's `nemotron` when its key is set).
+        cfg.models.clear();
         cfg.models.insert(
             "cloudy".into(),
             crate::config::ModelConfig {

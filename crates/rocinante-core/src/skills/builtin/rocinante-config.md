@@ -95,8 +95,10 @@ base_url = "https://integrate.api.nvidia.com/v1"
 api_key_env = "NVIDIA_API_KEY"
 
 [models]
-nemotron = { provider = "nvidia", model = "nvidia/nemotron-3.5-super-vl-120b-a12b" }
+qwen4 = { provider = "nvidia", model = "qwen/qwen4-35b-a3b" }
 ```
+
+`nemotron` is a built-in alias: with `NVIDIA_API_KEY` set it is there by itself, and each release points it at NVIDIA's current Nemotron. Do NOT add `[models.nemotron]` to the file: it would replace the built-in one and never be updated. Add it only when the user asks for a different model under that name.
 
 **Provider — Amazon Bedrock** (added by itself when AWS credentials exist; add this section only to set the region or the profile):
 

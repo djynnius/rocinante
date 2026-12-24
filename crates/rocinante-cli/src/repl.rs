@@ -542,8 +542,8 @@ async fn pick_nvidia_model(
         if typed.eq_ignore_ascii_case("local") {
             return Ok(None);
         }
-        let model = first_run::nvidia_model_ref(provider, typed);
-        let shown = model.split_once('/').map_or(model.as_str(), |(_, id)| id);
+        let model = first_run::nvidia_choice(config, provider, typed);
+        let shown = first_run::nvidia_shown(config, &model);
         println!("\x1b[90mconnecting to {shown} on NVIDIA…\x1b[0m");
         match first_run::check_nvidia_model(config, &model).await {
             Ok(()) => return Ok(Some(model)),

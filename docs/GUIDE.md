@@ -38,7 +38,11 @@ AWS credentials (`bedrock/…`: a Bedrock API key in
 **No Ollama, but an NVIDIA key?** When Ollama isn't running (or has no
 models yet) and `NVIDIA_API_KEY` is set (free at build.nvidia.com), the
 picker first asks which of NVIDIA's hosted models to use. Enter alone takes
-`nvidia/nemotron-3.5-super-vl-120b-a12b`. A bare name is NVIDIA's own
+`nemotron`, a built-in alias (today for
+`nvidia/nemotron-3.5-super-vl-120b-a12b`): it lives in Rocinante, not in your
+config file, so each release can point it at NVIDIA's current Nemotron, and
+it is in `/model` whenever `NVIDIA_API_KEY` is set (a `[models.nemotron]` of
+your own replaces it). A bare name is NVIDIA's own
 (`nemotron-3.5-lightning-30b-a3b` means `nvidia/nemotron-3.5-lightning-30b-a3b`);
 other publishers keep their prefix (`meta/llama-3.3-70b-instruct`).
 Rocinante sends the model one tiny request before starting on it. If it
@@ -46,7 +50,12 @@ doesn't answer, the picker says why — no such model, a key NVIDIA turned
 down, too many requests, no network — and asks for the NVIDIA model to
 connect to again; Esc stops a check that is taking too long. Tab skips to
 the model files below (with `--no-tui`, type `local`). The model you pick
-is remembered like any other. NVIDIA's free tier is meant for trying
+is remembered like any other. When the remembered model is one of
+NVIDIA's, each launch checks NVIDIA's model list (free, no request to the
+model); if the model is missing from it, Rocinante asks it once, and if
+NVIDIA says it has no such model, the picker opens and says so instead of
+the session failing at your first message. A slow or busy NVIDIA never
+counts: Rocinante starts on the model. NVIDIA's free tier is meant for trying
 models and has request limits, and your prompts and code go to NVIDIA.
 
 **No Ollama?** When Ollama isn't running (or has no models yet), the picker
@@ -577,7 +586,11 @@ added mid-session appear immediately; other sections (providers used at
 startup, permissions, agents, MCP/LSP) apply on the next launch. When an
 alias points at an Ollama tag, the picker shows one row for it —
 `tag  (alias)` — and hides the bare raw tag (no duplicate); the tag is
-still switchable if you type it. The work interface (sidebar, status,
+still switchable if you type it. Below the aliases and Ollama's tags come
+the models you used before by their own name (`provider/model`, such as
+the NVIDIA model the first launch asked for, or one typed after `/model`),
+the ten most recent: those whose key is still set and whose file is still
+there. The work interface (sidebar, status,
 `/context`) shows the alias while it's the active model, and switches are
 remembered by the picked name so alias settings like `num_ctx` survive a
 restart.

@@ -331,17 +331,22 @@ with `AWS_REGION` set) — no config file required.
 
 **No Ollama? Start on NVIDIA.** With `NVIDIA_API_KEY` set (a key is free at
 [build.nvidia.com](https://build.nvidia.com)) and Ollama not running, the
-first launch asks which NVIDIA model to use. Enter alone takes
-`nvidia/nemotron-3.5-super-vl-120b-a12b`; type another name to choose
+first launch asks which NVIDIA model to use. Enter alone takes the
+built-in `nemotron` alias (today `nvidia/nemotron-3.5-super-vl-120b-a12b`;
+each release points it at NVIDIA's current Nemotron, and it is always in
+`/model` while the key is set); type another name to choose
 (`nemotron-3.5-lightning-30b-a3b`, `meta/llama-3.3-70b-instruct`).
 Rocinante checks that the model answers before starting on it and asks
 again if it doesn't; Tab goes to the GGUF files on your machine instead.
+If NVIDIA later retires the model you're on, the next launch says so and
+asks for another.
 NVIDIA's free tier is for trying models and has request limits, and what
 you send goes to NVIDIA.
 
 Mid-session, `/model` opens a **picker overlay** listing everything
-switchable (config aliases plus every tag your Ollama server reports,
-including signed-in `:cloud` models) — arrow keys to move, Enter to switch
+switchable (config aliases, every tag your Ollama server reports,
+including signed-in `:cloud` models, and the models you used before by
+their own name, such as the NVIDIA model picked at the first launch) — arrow keys to move, Enter to switch
 with **conversation context preserved**, Esc to close. The current model is
 preselected and tagged. `/model <number|name|provider/model>` still
 switches directly without the picker. Aliased models are listed as

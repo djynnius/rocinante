@@ -101,6 +101,7 @@ fn load_layered(
     config.untrusted_stripped = stripped;
     inject_env_providers(&mut config);
     drop_keyless_providers(&mut config, &rocinante_providers::bedrock::process_env);
+    inject_builtin_models(&mut config);
     inject_local_provider(&mut config);
     if config.defaults.builtin_agents {
         inject_builtin_agents(&mut config);
@@ -549,6 +550,30 @@ fn inject_env_providers_with(config: &mut Config, env: rocinante_providers::bedr
     }
 }
 
+/// Built-in aliases, kept in the program (not written to the config file)
+/// so a release can move one when its provider retires the model:
+/// `nemotron` while NVIDIA's provider is on (its key is set). A `[models]`
+/// entry of the same name wins.
+fn inject_builtin_models(config: &mut Config) {
+    use crate::first_run::{NVIDIA_ALIAS, NVIDIA_DEFAULT_MODEL, nvidia_provider};
+    if config.models.contains_key(NVIDIA_ALIAS) {
+        return;
+    }
+    if let Some(provider) = nvidia_provider(config) {
+        config.models.insert(
+            NVIDIA_ALIAS.to_string(),
+            crate::config::ModelConfig {
+                provider,
+                model: NVIDIA_DEFAULT_MODEL.to_string(),
+                num_ctx: None,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+            },
+        );
+    }
+}
+
 /// Switch off API providers whose credentials are missing, recording why
 /// in `keyless_providers`, so one missing key costs only that provider's
 /// models instead of stopping Rocinante. `env` is the environment lookup,
@@ -618,8 +643,16 @@ mod tests {
         assert_eq!(config.defaults.mode, Mode::Normal);
         assert_eq!(config.defaults.effort, rocinante_providers::Effort::High);
         assert!(config.providers.contains_key("ollama"));
-        // No model is built in: the first launch asks.
-        assert!(config.models.is_empty(), "{:?}", config.models.keys());
+        // No model is built in but NVIDIA's (there when this environment
+        // has NVIDIA's key): the first launch asks.
+        assert!(
+            config
+                .models
+                .keys()
+                .all(|k| k == crate::first_run::NVIDIA_ALIAS),
+            "{:?}",
+            config.models.keys()
+        );
         assert!(config.defaults.model.is_none());
         assert!(config.is_retired_main("main"));
     }
@@ -1148,6 +1181,39 @@ model = "qwen3:8b"
         };
         drop_keyless_providers(&mut config, &env);
         assert!(config.providers.contains_key("bedrock"));
+    }
+
+    #[test]
+    fn nvidia_s_provider_brings_the_nemotron_alias() {
+        use crate::first_run::{NVIDIA_ALIAS, NVIDIA_BASE_URL, NVIDIA_DEFAULT_MODEL};
+        let mut config = load_from(
+            Path::new("/nonexistent/a.toml"),
+            Path::new("/nonexistent/b.toml"),
+        )
+        .unwrap();
+        let nvidia = || ProviderConfig::Openai {
+            base_url: NVIDIA_BASE_URL.into(),
+            api_key_env: "NVIDIA_API_KEY".into(),
+            concurrency: 4,
+        };
+        // No NVIDIA provider (its key isn't set): no alias.
+        config.providers.retain(|_, p| !matches!(p, ProviderConfig::Openai { base_url, .. } if base_url.contains("nvidia")));
+        config.models.clear();
+        inject_builtin_models(&mut config);
+        assert!(config.models.is_empty());
+
+        config.providers.insert("nvidia".into(), nvidia());
+        inject_builtin_models(&mut config);
+        let m = &config.models[NVIDIA_ALIAS];
+        assert_eq!(
+            (m.provider.as_str(), m.model.as_str()),
+            ("nvidia", NVIDIA_DEFAULT_MODEL)
+        );
+
+        // The user's own `nemotron` wins.
+        config.models.get_mut(NVIDIA_ALIAS).unwrap().model = "nvidia/my-pick".into();
+        inject_builtin_models(&mut config);
+        assert_eq!(config.models[NVIDIA_ALIAS].model, "nvidia/my-pick");
     }
 
     #[test]

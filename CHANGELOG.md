@@ -6,6 +6,32 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.1] — 2026-12-24
+
+`/model` keeps the models you used, NVIDIA's Nemotron has a built-in alias,
+and a model NVIDIA retired sends you to the picker.
+
+### Added
+- **A built-in `nemotron` alias.** With `NVIDIA_API_KEY` set, `nemotron` is
+  in `/model` (today `nvidia/nemotron-3.5-super-vl-120b-a12b`), and Enter
+  at the first launch's NVIDIA question takes it. It lives in Rocinante,
+  not in the config file, so a release can point it at a new model when
+  NVIDIA retires this one; a `[models.nemotron]` of your own wins.
+
+### Changed
+- **A remembered model NVIDIA no longer has** opens the model picker at
+  launch, saying so, instead of the session failing at the first message.
+  Rocinante checks NVIDIA's free model list; a model missing from it is
+  asked once, and only NVIDIA's "no such model" counts.
+
+### Fixed
+- **`/model` lists the models you used before**, not only aliases and
+  Ollama's tags. Without Ollama (Windows with an NVIDIA key, say), the
+  NVIDIA model picked at the first launch went missing from `/model` as
+  soon as `/config` added an alias. Rocinante now remembers the last ten
+  models chosen and lists those that still work after the aliases and
+  Ollama's tags.
+
 ## [1.12.0] — 2026-12-23
 
 Google's Gemini Decision 2 decides, and a decision model on Ollama works by

@@ -178,7 +178,8 @@ impl PickerState {
         match code {
             KeyCode::Enter => {
                 self.notice = None;
-                Some(Outcome::Check(first_run::nvidia_model_ref(
+                Some(Outcome::Check(first_run::nvidia_choice(
+                    &self.config,
                     &provider,
                     &self.input,
                 )))
@@ -388,7 +389,7 @@ async fn check_nvidia(
     term_events: &mut EventStream,
     model: &str,
 ) -> anyhow::Result<bool> {
-    let shown = model.split_once('/').map_or(model, |(_, id)| id);
+    let shown = first_run::nvidia_shown(&state.config, model);
     state.notice = Some(Notice::Info(format!(
         "Connecting to {shown} on NVIDIA… (Esc stops)"
     )));
@@ -630,6 +631,7 @@ mod tests {
             local_dir: None,
             ollama_url: Some("http://localhost:11434".into()),
             nvidia: None,
+            note: None,
         }
     }
 
@@ -854,15 +856,37 @@ mod tests {
         assert!(matches!(out, Outcome::Pick(m) if m == "minimax-m3:cloud"));
     }
 
-    /// Ollama down, `NVIDIA_API_KEY` set.
+    /// Ollama down, `NVIDIA_API_KEY` set: NVIDIA's provider and its
+    /// built-in `nemotron` alias are there (as the config loader adds them),
+    /// whatever this machine's environment holds.
     fn with_nvidia() -> PickerOptions {
+        let mut config = config();
+        config.providers.insert(
+            "nvidia".into(),
+            rocinante_core::config::ProviderConfig::Openai {
+                base_url: first_run::NVIDIA_BASE_URL.into(),
+                api_key_env: "NVIDIA_API_KEY".into(),
+                concurrency: 4,
+            },
+        );
+        config.models.insert(
+            first_run::NVIDIA_ALIAS.into(),
+            rocinante_core::config::ModelConfig {
+                provider: "nvidia".into(),
+                model: first_run::NVIDIA_DEFAULT_MODEL.into(),
+                num_ctx: None,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+            },
+        );
         PickerOptions {
             choices: Choices {
                 providers: vec!["nvidia".into()],
                 nvidia: Some("nvidia".into()),
                 ..choices(Source::OllamaDown, vec![])
             },
-            config: config(),
+            config,
         }
     }
 
@@ -874,9 +898,29 @@ mod tests {
         assert!(banner.contains("NVIDIA_API_KEY"), "{banner}");
     }
 
+    /// Enter alone takes the built-in alias, so the model remembered is
+    /// `nemotron` and follows the model a later release names.
     #[test]
-    fn enter_alone_tries_the_default_nvidia_model() {
+    fn enter_alone_tries_the_built_in_nemotron_alias() {
         let mut s = PickerState::new(with_nvidia());
+        let out = press(&mut s, KeyCode::Enter).unwrap();
+        assert!(
+            matches!(&out, Outcome::Check(m) if m == "nemotron"),
+            "{out:?}"
+        );
+        assert_eq!(
+            first_run::nvidia_shown(&s.config, "nemotron"),
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+
+        // A user's own `nemotron` is theirs: Enter names the default model.
+        let mut opts = with_nvidia();
+        opts.config
+            .models
+            .get_mut(first_run::NVIDIA_ALIAS)
+            .unwrap()
+            .model = "nvidia/my-pick".into();
+        let mut s = PickerState::new(opts);
         let out = press(&mut s, KeyCode::Enter).unwrap();
         assert!(
             matches!(&out, Outcome::Check(m) if m == "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"),

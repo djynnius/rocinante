@@ -176,7 +176,8 @@ fn startup_picker(use_tui: bool, no_tui: bool) -> Picker {
 /// 5. else → a clear guidance error (no hardcoded default).
 ///
 /// Interactively, a remembered or default model whose provider is off for a
-/// missing API key counts as no choice, so the picker offers another.
+/// missing API key counts as no choice, so the picker offers another; so
+/// does one NVIDIA no longer has, and the picker says so.
 ///
 /// `main` — the alias Rocinante used to build in — counts as no choice
 /// unless the config still defines it.
@@ -198,16 +199,29 @@ async fn resolve_startup_model(
             && !config.is_retired_main(m)
             && (!can_pick || config.missing_key(m).is_none())
     };
-    if let Some(m) = state::load().last_model.filter(|m| chosen(m)) {
-        return Ok(m);
-    }
-    if let Some(m) = config.defaults.model.clone().filter(|m| chosen(m)) {
-        return Ok(m);
+    let mut note = None;
+    for m in [state::load().last_model, config.defaults.model.clone()]
+        .into_iter()
+        .flatten()
+        .filter(|m| chosen(m))
+    {
+        let gone = if can_pick {
+            first_run::gone_model(config, &m).await
+        } else {
+            None
+        };
+        match gone {
+            Some(why) => {
+                note.get_or_insert(why);
+            }
+            None => return Ok(m),
+        }
     }
     // Only look for choices (which asks Ollama) when we will prompt.
     let chosen = match picker {
         Picker::Tui => {
-            let choices = first_run::choices(config).await;
+            let mut choices = first_run::choices(config).await;
+            choices.note = note;
             rocinante_tui::pick_model(rocinante_tui::PickerOptions {
                 choices,
                 config: config.clone(),
@@ -215,7 +229,8 @@ async fn resolve_startup_model(
             .await?
         }
         Picker::Repl => {
-            let choices = first_run::choices(config).await;
+            let mut choices = first_run::choices(config).await;
+            choices.note = note;
             repl::pick_model(choices, config).await?
         }
         Picker::None => bail!(

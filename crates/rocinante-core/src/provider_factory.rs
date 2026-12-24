@@ -280,7 +280,9 @@ pub fn canonical_name(config: &Config, name: &str, model: &ModelConfig) -> Strin
 
 /// The switchable-model list shown by `/model`: config aliases first, then
 /// every tag each Ollama provider reports (local *and* signed-in cloud
-/// tags). Discovery failure degrades to aliases-only.
+/// tags), then the models used before that are neither (an NVIDIA model
+/// picked at the first launch, a `provider/model` typed). Discovery failure
+/// degrades to aliases and used models.
 pub struct ModelCatalog {
     pub entries: Vec<String>,
     /// Inventory metadata parallel to `entries` (aliases + local tags).
@@ -305,6 +307,13 @@ pub enum ModelOrigin {
     },
     /// `[models]` alias pointing at a provider; `model` is the underlying tag.
     Alias { provider: String, model: String },
+    /// A model used before by its own name (`provider/model`): no alias,
+    /// not an Ollama tag. `local` is a GGUF file run in-process.
+    Used {
+        provider: String,
+        model: String,
+        local: bool,
+    },
 }
 
 /// One picker row: `value` is what selection resolves (the alias key or raw
@@ -340,16 +349,27 @@ impl ModelCatalog {
     }
 
     /// Which entry is the current model. Exact name match first (display
-    /// names use the alias key), else the first alias whose underlying tag
-    /// matches (covers a `current` that is a resolved wire tag).
+    /// names use the alias key), else the first alias or used model whose
+    /// underlying tag matches, alone (a resolved wire tag) or after its
+    /// provider (`nvidia/nvidia/nemotron-…` for the `nemotron` alias).
     pub fn current_index(&self, current: &str) -> Option<usize> {
         // `info` is parallel to `entries`, so one index serves both.
         if let Some(i) = self.info.iter().position(|i| i.name == current) {
             return Some(i);
         }
-        self.info
-            .iter()
-            .position(|i| matches!(&i.origin, ModelOrigin::Alias { model, .. } if model == current))
+        self.info.iter().position(|i| match &i.origin {
+            ModelOrigin::Alias { provider, model }
+            | ModelOrigin::Used {
+                provider, model, ..
+            } => {
+                model == current
+                    || current
+                        .strip_prefix(provider.as_str())
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        == Some(model.as_str())
+            }
+            ModelOrigin::Local { .. } => false,
+        })
     }
 
     /// Numbered listing with the current model marked.
@@ -412,6 +432,18 @@ impl ModelCatalog {
                     "- {}{current}: alias for {model} via {provider} — cloud aliases cost money per token; strong reasoning\n",
                     info.name
                 ),
+                ModelOrigin::Used {
+                    provider,
+                    local: true,
+                    ..
+                } => format!(
+                    "- {}{current}: a GGUF file via {provider} — local model\n",
+                    info.name
+                ),
+                ModelOrigin::Used { provider, .. } => format!(
+                    "- {}{current}: via {provider} — cloud models cost money per token\n",
+                    info.name
+                ),
             };
             out.push_str(&line);
         }
@@ -443,6 +475,12 @@ fn parse_billions(s: &str) -> Option<f64> {
 }
 
 pub async fn catalog(config: &Config) -> ModelCatalog {
+    catalog_with(config, &crate::state::load().used_models()).await
+}
+
+/// [`catalog`] with the models used before given (newest first), not read
+/// from `~/.rocinante/state.toml`.
+pub async fn catalog_with(config: &Config, used: &[String]) -> ModelCatalog {
     // Aliases on a provider that is off for a missing key aren't offered,
     // nor those on a decision API (they can't chat).
     let usable = || {
@@ -497,6 +535,7 @@ pub async fn catalog(config: &Config) -> ModelCatalog {
             }
         }
     }
+    add_used(config, used, &mut entries, &mut info);
     ModelCatalog {
         entries,
         info,
@@ -506,6 +545,60 @@ pub async fn catalog(config: &Config) -> ModelCatalog {
 
 /// Underlying model tags already represented by an alias pointing at this
 /// Ollama provider — their raw tags should not also appear in `/model`.
+/// The models used before (then `[defaults] model`) that the list lacks and
+/// that still work: their provider is on, their key is set, their file is
+/// there, they chat. An alias stands for its own model, and Ollama lists its
+/// own: a tag it no longer lists is gone.
+fn add_used(
+    config: &Config,
+    used: &[String],
+    entries: &mut Vec<String>,
+    info: &mut Vec<ModelInfo>,
+) {
+    const MAX_USED: usize = 8;
+    let aliased: HashSet<(String, String)> = config
+        .models
+        .values()
+        .map(|m| (m.provider.clone(), m.model.clone()))
+        .collect();
+    let mut added = 0;
+    for name in used.iter().chain(config.defaults.model.as_ref()) {
+        let name = name.trim();
+        if added == MAX_USED
+            || name.is_empty()
+            || config.is_retired_main(name)
+            || entries.iter().any(|e| e == name)
+        {
+            continue;
+        }
+        let Some(m) = config.resolve_model(name) else {
+            continue;
+        };
+        let on_ollama = matches!(
+            config.providers.get(&m.provider),
+            Some(ProviderConfig::Ollama { .. })
+        );
+        if on_ollama
+            || aliased.contains(&(m.provider.clone(), m.model.clone()))
+            || resolve(config, name).is_err()
+        {
+            continue;
+        }
+        let local =
+            m.provider == crate::local_models::PROVIDER || is_llama_provider(config, &m.provider);
+        entries.push(name.to_string());
+        info.push(ModelInfo {
+            name: name.to_string(),
+            origin: ModelOrigin::Used {
+                provider: m.provider,
+                model: m.model,
+                local,
+            },
+        });
+        added += 1;
+    }
+}
+
 fn alias_covered_tags<'a>(
     models: &'a BTreeMap<String, ModelConfig>,
     provider_name: &str,
@@ -754,7 +847,7 @@ myalias = { provider = "ollama", model = "some:tag", num_ctx = 4096 }
         .unwrap();
         let config =
             crate::config::load_from(&dir.path().join("nonexistent.toml"), &project).unwrap();
-        let cat = catalog(&config).await;
+        let cat = catalog_with(&config, &[]).await;
         assert!(
             cat.entries.contains(&"myalias".to_string()),
             "{:?}",
@@ -762,6 +855,80 @@ myalias = { provider = "ollama", model = "some:tag", num_ctx = 4096 }
         );
         assert!(cat.info.iter().any(|i| i.name == "myalias"
             && matches!(&i.origin, ModelOrigin::Alias { model, .. } if model == "some:tag")));
+    }
+
+    /// Windows with NVIDIA's key and no Ollama: the Nemotron model picked at
+    /// the first launch is no alias, and `/config` added Qwen as one. Both
+    /// are offered; models that no longer work are not.
+    #[tokio::test]
+    async fn the_models_used_before_are_offered_with_the_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("config.toml");
+        std::fs::write(
+            &project,
+            r#"
+[defaults]
+model = "nv/meta/llama-x"
+
+[providers.ollama]
+type = "ollama"
+base_url = "http://127.0.0.1:1"
+
+[providers.nv]
+type = "openai"
+base_url = "http://127.0.0.1:1/v1"
+api_key_env = "PATH"
+
+[providers.gone]
+type = "openai"
+base_url = "http://127.0.0.1:1/v1"
+api_key_env = "RCN_TEST_NO_SUCH_KEY"
+
+[providers.sys]
+type = "systemone"
+base_url = "http://127.0.0.1:1"
+
+[models]
+qwen = { provider = "nv", model = "qwen/qwen4" }
+"#,
+        )
+        .unwrap();
+        let mut config =
+            crate::config::load_from(&dir.path().join("nonexistent.toml"), &project).unwrap();
+        // Only the aliases set here, not NVIDIA's built-in one (there when
+        // this environment has NVIDIA's key).
+        config.models.retain(|name, _| name == "qwen");
+        let used: Vec<String> = [
+            "nv/nvidia/nemotron-x",
+            "qwen",
+            "nv/qwen/qwen4",   // the qwen alias's own model
+            "ollama/gone:tag", // Ollama lists its own
+            "gone/some-model", // its key isn't set
+            "sys/jev",         // a decision API
+            "nowhere/model",   // no such provider
+            "nv/nvidia/nemotron-x",
+        ]
+        .map(String::from)
+        .to_vec();
+        let cat = catalog_with(&config, &used).await;
+        assert_eq!(
+            cat.entries,
+            ["qwen", "nv/nvidia/nemotron-x", "nv/meta/llama-x"]
+        );
+        assert_eq!(cat.current_index("nv/nvidia/nemotron-x"), Some(1));
+        // The wire tag, as the line mode names the current model.
+        assert_eq!(cat.current_index("nvidia/nemotron-x"), Some(1));
+        // An alias by its provider and model, as the first launch names it.
+        assert_eq!(cat.current_index("nv/qwen/qwen4"), Some(0));
+        assert!(
+            cat.listing("nv/nvidia/nemotron-x")
+                .contains("nv/nvidia/nemotron-x ← current")
+        );
+        assert_eq!(cat.pick("2"), "nv/nvidia/nemotron-x");
+        assert!(
+            cat.delegation_briefing("qwen")
+                .contains("- nv/nvidia/nemotron-x: via nv — cloud models cost money per token")
+        );
     }
 
     fn alias_catalog() -> ModelCatalog {
