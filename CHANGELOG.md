@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.14.2] — 2026-12-25
+
+In a project you haven't trusted, Rocinante reads and updates only the
+BRAINBOX.md it wrote itself.
+
 ### Changed
 
 - **BRAINBOX.md in untrusted projects.** A repo can ship one to steer the
