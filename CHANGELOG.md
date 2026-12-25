@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **BRAINBOX.md in untrusted projects.** A repo can ship one to steer the
+  model, so in a project you haven't trusted only the copy Rocinante wrote
+  itself is read or updated. It keeps a fingerprint of each copy it writes
+  in `~/.rocinante/brainboxes.toml`, outside any repo's reach. A copy that
+  came with the project or changed outside Rocinante gets a startup notice
+  instead, and never reaches the model that updates the notes. Notes
+  already on disk when you upgrade count as Rocinante's own.
+
 ## [1.14.1] — 2026-12-25
 
 `glob` and `grep` find dotfiles, and `.rocinante/PILOT.md` waits for

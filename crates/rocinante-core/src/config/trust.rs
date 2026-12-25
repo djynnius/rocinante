@@ -16,7 +16,7 @@ fn store_path() -> Option<PathBuf> {
 
 /// Canonical string key for a project directory (falls back to the given path
 /// when it can't be canonicalized, e.g. it doesn't exist yet).
-fn key(project_dir: &Path) -> String {
+pub(crate) fn key(project_dir: &Path) -> String {
     project_dir
         .canonicalize()
         .unwrap_or_else(|_| project_dir.to_path_buf())

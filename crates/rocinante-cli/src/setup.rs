@@ -331,18 +331,24 @@ pub async fn build(
     // Only the compact head (goals + next steps) is injected; the model reads
     // the full BRAINBOX.md on demand. The full text is loaded separately for
     // the dashboard's memory panel (display only, never sent).
-    if let Some(head) = brainbox::load_head(&cwd) {
-        let section = prompt::brainbox_section(&head);
-        breakdown.brainbox = estimate_text(&section);
-        system_prompt.push_str(&section);
-    }
-    breakdown.memory_preview = brainbox::load(&cwd).map(|full| {
-        let mut cut = full.len().min(2000);
-        while !full.is_char_boundary(cut) {
-            cut -= 1;
+    // In an untrusted project only the copy Rocinante wrote itself counts.
+    let brainbox_standing = brainbox::standing(&cwd, config.project_trusted);
+    let brainbox_notice = (brainbox_standing == brainbox::Standing::NotOurs)
+        .then(|| brainbox::NOT_OURS_NOTICE.to_string());
+    if brainbox_standing == brainbox::Standing::Usable {
+        if let Some(head) = brainbox::load_head(&cwd) {
+            let section = prompt::brainbox_section(&head);
+            breakdown.brainbox = estimate_text(&section);
+            system_prompt.push_str(&section);
         }
-        full[..cut].to_string()
-    });
+        breakdown.memory_preview = brainbox::load(&cwd).map(|full| {
+            let mut cut = full.len().min(2000);
+            while !full.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            full[..cut].to_string()
+        });
+    }
 
     // Construction is cheap (no server spawns); the tool is only worth its
     // schema cost when some server's binary is actually installed.
@@ -424,6 +430,7 @@ pub async fn build(
     // Providers switched off because their API key isn't set.
     let mut notices = config.keyless_notices();
     notices.extend(instructions_notice);
+    notices.extend(brainbox_notice);
     // A one-shot aux prompt (brainbox/lessons/verifier) is ≤ ~6k tokens, so
     // an 8k window fits with room while shrinking the KV allocation 4×.
     const AUX_NUM_CTX: u32 = 8192;
@@ -472,6 +479,7 @@ pub async fn build(
                 bb_params,
                 config.brainbox.update_every_turns,
             )
+            .with_trust(config.project_trusted)
             .with_scheduler(Arc::clone(&scheduler)),
         );
     }

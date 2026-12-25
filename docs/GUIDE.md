@@ -1188,6 +1188,13 @@ remain loadable.
   the model reads the full file on demand (via the `read` tool) when it
   needs earlier decisions, state, or gotchas — so memory doesn't sit in
   every request. Delete it any time to start fresh.
+  A repo can ship a BRAINBOX.md too, so in a project you haven't trusted
+  only the copy Rocinante wrote itself is read and updated: it keeps a
+  fingerprint of each copy it writes in `~/.rocinante/brainboxes.toml`. A
+  copy that came with the project, or changed outside Rocinante (a pull, a
+  hand edit), is left alone with a startup notice until you `/trust` the
+  project. Notes already on disk before this check arrived count as
+  Rocinante's own.
 
 ## Context hygiene
 
@@ -1538,8 +1545,8 @@ repo, run **`/trust`** (remembered per-project in `~/.rocinante/trust.toml`) and
 restart — the full config then applies. Your **user-wide**
 `~/.rocinante/config.toml` is always trusted; only project configs are gated.
 Trust also decides whether the project's `.rocinante/PILOT.md`, `AGENTS.md`
-and `CLAUDE.md` are read, and whether the check after edits runs in normal
-mode.
+and `CLAUDE.md` are read, whether a BRAINBOX.md Rocinante didn't write is
+used, and whether the check after edits runs in normal mode.
 
 ## Outside content (prompt injection)
 
