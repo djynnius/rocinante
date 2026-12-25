@@ -4,6 +4,7 @@ pub mod ask;
 pub mod checks;
 pub mod decide;
 pub mod events;
+pub mod hooks;
 mod repeats;
 pub mod subagent;
 

@@ -15,6 +15,8 @@ pub enum ConfigError {
     UnknownDefaultModel(String),
     #[error("mcp server `{0}` must set exactly one of `command` (stdio) or `url` (http)")]
     BadMcpServer(String),
+    #[error("[[hooks]] in {0}: {1}")]
+    BadHooks(String, String),
 }
 
 /// Built-in defaults: a local Ollama provider and no model. The first
@@ -35,6 +37,8 @@ type = "ollama"
 const UNTRUSTED_STRIP_TABLES: &[&str] = &[
     // `browser.path` names a program to run.
     "browser",
+    // Commands run around tool calls.
+    "hooks",
     "providers",
     "mcp",
     "lsp",
@@ -100,6 +104,12 @@ fn load_layered(
         .map_err(Box::new)?;
     config.untrusted_stripped = stripped;
     config.project_trusted = trusted;
+    // Merging replaces a list, so a project's hooks would drop yours: both
+    // files are read on their own and both lists kept.
+    config.hooks = read_hooks(user_config, false)?;
+    if trusted {
+        config.hooks.extend(read_hooks(project_config, true)?);
+    }
     inject_env_providers(&mut config);
     drop_keyless_providers(&mut config, &rocinante_providers::bedrock::process_env);
     inject_builtin_models(&mut config);
@@ -125,6 +135,28 @@ fn names_local_file(model: &str) -> bool {
 /// stripped — its `check_command` runs a shell command outside the
 /// permission engine; so is `toolbox`, whose `dir` goes on PATH and whose
 /// `tools` name binaries to download.)
+/// The `[[hooks]]` of one config file.
+fn read_hooks(
+    path: &Path,
+    from_project: bool,
+) -> Result<Vec<crate::config::HookConfig>, ConfigError> {
+    #[derive(serde::Deserialize)]
+    struct OnlyHooks {
+        #[serde(default)]
+        hooks: Vec<crate::config::HookConfig>,
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok(Vec::new());
+    };
+    let parsed: OnlyHooks = toml::from_str(&raw)
+        .map_err(|e| ConfigError::BadHooks(path.display().to_string(), e.message().to_string()))?;
+    let mut hooks = parsed.hooks;
+    for hook in &mut hooks {
+        hook.from_project = from_project;
+    }
+    Ok(hooks)
+}
+
 fn sanitize_untrusted_project(raw: &str) -> (String, Vec<String>) {
     let Ok(mut value) = raw.parse::<toml::Value>() else {
         return (
@@ -1348,6 +1380,47 @@ model = "qwen3:8b"
             config.defaults.instruction_files,
             ["AGENTS.md", "CLAUDE.md"]
         );
+    }
+
+    #[test]
+    fn hooks_from_your_config_and_a_trusted_projects_both_run() {
+        use crate::config::HookEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(
+            &user,
+            "[[hooks]]\non = \"turn_end\"\ncommand = \"notify\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            "[[hooks]]\non = \"after_edit\"\ncommand = \"prettier --write {path}\"\nmatch = \"*.ts\"\n",
+        )
+        .unwrap();
+        let trusted = load_layered(&user, &project, true).unwrap();
+        let hooks: Vec<(HookEvent, &str, bool)> = trusted
+            .hooks
+            .iter()
+            .map(|h| (h.on, h.command.as_str(), h.from_project))
+            .collect();
+        assert_eq!(
+            hooks,
+            [
+                (HookEvent::TurnEnd, "notify", false),
+                (HookEvent::AfterEdit, "prettier --write {path}", true)
+            ]
+        );
+        assert_eq!(trusted.hooks[1].matches.as_deref(), Some("*.ts"));
+        assert_eq!(trusted.hooks[0].timeout_secs, 30);
+        // Untrusted, the project's hooks are dropped, and the notice says so.
+        let untrusted = load_layered(&user, &project, false).unwrap();
+        assert_eq!(untrusted.hooks.len(), 1);
+        assert_eq!(untrusted.untrusted_stripped, ["hooks"]);
+        // A typo in `on` is a config error that names the file.
+        std::fs::write(&user, "[[hooks]]\non = \"after_edits\"\ncommand = \"x\"\n").unwrap();
+        let err = load_layered(&user, Path::new("/nonexistent/p.toml"), true).unwrap_err();
+        assert!(err.to_string().contains("after_edits"), "{err}");
     }
 
     #[test]

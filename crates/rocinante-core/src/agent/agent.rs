@@ -198,6 +198,8 @@ pub struct Agent {
     /// The end-of-turn project check; None = off (tests, or
     /// `[checks] enabled = false`).
     checks: Option<Checks>,
+    /// The user's `[[hooks]]`.
+    hooks: Option<Arc<super::hooks::Hooks>>,
     /// The check failure the model last left in place, so the same errors
     /// aren't sent back every turn.
     known_failure: Option<String>,
@@ -255,6 +257,7 @@ impl Agent {
             pending_compaction: Arc::new(Mutex::new(None)),
             proactive_in_flight: Arc::new(AtomicBool::new(false)),
             checks: None,
+            hooks: None,
             known_failure: None,
             check_trust_noticed: false,
         };
@@ -272,6 +275,12 @@ impl Agent {
     /// Run the project's check at the end of a turn that edited files.
     pub fn with_checks(mut self, checks: Option<Checks>) -> Self {
         self.checks = checks;
+        self
+    }
+
+    /// The user's `[[hooks]]` (see `agent::hooks`).
+    pub fn with_hooks(mut self, hooks: Option<Arc<super::hooks::Hooks>>) -> Self {
+        self.hooks = hooks;
         self
     }
 
@@ -702,6 +711,25 @@ impl Agent {
         // sees a fully-certified result.
         if did_work && result.is_ok() && !self.cancel.is_cancelled() {
             self.iterate_verification(&ask, &mut final_text, Some(turn_start))
+                .await;
+        }
+
+        // The user's turn_end hooks: only for the user's own turns.
+        if self.settings.depth == 0
+            && let Some(hooks) = &self.hooks
+        {
+            let status = if self.cancel.is_cancelled() {
+                "cancelled"
+            } else if matches!(
+                result,
+                Ok(()) | Err(AgentError::IterationLimit(_) | AgentError::Repeating { .. })
+            ) {
+                "done"
+            } else {
+                "failed"
+            };
+            hooks
+                .turn_end(status, &final_text, &self.settings.cwd, &self.events)
                 .await;
         }
 
@@ -1896,6 +1924,34 @@ impl Agent {
                 None => {}
             }
         }
+        // The user's before_tool hooks, for anything the rules let through:
+        // before asking, so a blocked call never asks.
+        if !matches!(decision, Decision::Deny { .. })
+            && let Some(hooks) = &self.hooks
+            && let Some(reason) = hooks
+                .before_tool(
+                    tool.name(),
+                    &call.arguments,
+                    &self.settings.cwd,
+                    &self.cancel,
+                )
+                .await
+        {
+            let said = reason
+                .lines()
+                .skip_while(|l| !l.starts_with("It said:"))
+                .nth(1)
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect::<String>();
+            self.events.send(AgentEvent::ToolFinished {
+                call_id: call.id.clone(),
+                output_preview: format!("blocked by your hook: {said}"),
+                is_error: true,
+            });
+            return Message::tool_result(&call.id, reason);
+        }
         match decision {
             Decision::Deny { reason } => {
                 self.events.send(AgentEvent::ToolFinished {
@@ -1974,11 +2030,30 @@ impl Agent {
                 });
             }
         }
-        let content = if output.is_error {
+        let mut content = if output.is_error {
             format!("ERROR: {content}")
         } else {
             content
         };
+        // The user's after_edit hooks, once `edit` or `write` changed a file.
+        if !output.is_error
+            && tool.kind() == ToolKind::Edit
+            && let Some(hooks) = &self.hooks
+        {
+            for note in hooks
+                .after_edit(
+                    tool.name(),
+                    &call.arguments,
+                    &self.settings.cwd,
+                    &self.cancel,
+                    &self.events,
+                )
+                .await
+            {
+                content.push_str("\n\n");
+                content.push_str(&note);
+            }
+        }
         let mut message = Message::tool_result(&call.id, content);
         message.images = output.images;
         message
@@ -4205,6 +4280,89 @@ mod tests {
             },
             trusted,
         })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hooks_run_before_tools_after_edits_and_when_the_turn_ends() {
+        use crate::config::{HookConfig, HookEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let results = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&results);
+        let provider = Arc::new(FnProvider(move |req: &ChatRequest| {
+            let done: Vec<String> = req
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::Tool)
+                .map(|m| m.content.clone())
+                .collect();
+            *seen.lock().unwrap() = done.clone();
+            let call = |name: &str, arguments| {
+                Ok(vec![
+                    ChatDelta::ToolCall(ToolCall {
+                        id: format!("c{}", done.len()),
+                        name: name.into(),
+                        arguments,
+                    }),
+                    ChatDelta::Done(StopReason::ToolUse),
+                ])
+            };
+            match done.len() {
+                0 => call(
+                    "write",
+                    serde_json::json!({"path": "out.txt", "content": "messy"}),
+                ),
+                1 => call("bash", serde_json::json!({"command": "npm install"})),
+                _ => Ok(text("done")),
+            }
+        }));
+        let mut tools = write_tools();
+        tools.register(Arc::new(crate::tools::BashTool));
+        let (agent, mut rx) =
+            scripted_agent(provider, tools, dir.path(), Mode::Turbo, Default::default());
+        let hook = |on, command: &str, matches: &str| HookConfig {
+            on,
+            command: command.into(),
+            matches: Some(matches.into()),
+            timeout_secs: 30,
+            from_project: false,
+        };
+        let mut agent = agent.with_hooks(super::super::hooks::Hooks::from_list(&[
+            hook(HookEvent::AfterEdit, "printf tidy > {path}", "*.txt"),
+            hook(
+                HookEvent::BeforeTool,
+                r#"case "$ROCINANTE_COMMAND" in npm*) echo "use pnpm here" >&2; exit 1;; esac"#,
+                "bash",
+            ),
+            hook(
+                HookEvent::TurnEnd,
+                "echo \"$ROCINANTE_TURN\" > turn.txt",
+                "*",
+            ),
+        ]));
+        let result = agent.submit("set it up").await.unwrap();
+        assert_eq!(result.final_text, "done");
+        let results = results.lock().unwrap().clone();
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(
+            results[0].contains("changed out.txt after your edit. Read out.txt again"),
+            "{results:?}"
+        );
+        assert!(
+            results[1].contains("blocked this call, so it did NOT run")
+                && results[1].contains("use pnpm here"),
+            "{results:?}"
+        );
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("out.txt"), "tidy", "the formatter ran after the write");
+        assert_eq!(read("turn.txt"), "done\n", "turbo skips no hook");
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|e| matches!(e,
+            AgentEvent::ToolCallStarted { name, summary, .. }
+                if name == "hook" && summary == "hook: printf tidy > 'out.txt'")));
+        assert!(events.iter().any(|e| matches!(e,
+            AgentEvent::ToolFinished { output_preview, is_error: true, .. }
+                if output_preview == "blocked by your hook: use pnpm here")));
     }
 
     #[cfg(unix)]

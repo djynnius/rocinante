@@ -422,7 +422,8 @@ pub async fn build(
     )
     .with_lsp(Arc::clone(&lsp))
     .with_scheduler(Arc::clone(&scheduler))
-    .with_checks(rocinante_core::agent::checks::Checks::from_config(config));
+    .with_checks(rocinante_core::agent::checks::Checks::from_config(config))
+    .with_hooks(rocinante_core::agent::hooks::Hooks::from_config(config));
     agent.set_sub_model(sub_ref);
     if let Some(crew) = &crew {
         agent = agent.with_crew(Arc::clone(crew));
@@ -430,6 +431,7 @@ pub async fn build(
     // Providers switched off because their API key isn't set.
     let mut notices = config.keyless_notices();
     notices.extend(instructions_notice);
+    notices.extend(rocinante_core::agent::hooks::Hooks::notices(config));
     notices.extend(brainbox_notice);
     // A one-shot aux prompt (brainbox/lessons/verifier) is ≤ ~6k tokens, so
     // an 8k window fits with room while shrinking the KV allocation 4×.

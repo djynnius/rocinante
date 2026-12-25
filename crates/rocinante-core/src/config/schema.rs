@@ -31,6 +31,11 @@ pub struct Config {
     /// model to fix.
     #[serde(default)]
     pub checks: ChecksConfig,
+    /// `[[hooks]]`: your own commands, run before a tool call, after an
+    /// edit, or when a turn ends. Your config's hooks and a trusted
+    /// project's both run.
+    #[serde(default)]
+    pub hooks: Vec<HookConfig>,
     /// `[scrutiny]` (formerly `[verification]`): a critic reviews answers
     /// and completed work before the user sees them.
     #[serde(default, alias = "verification")]
@@ -585,6 +590,53 @@ impl Default for LearningConfig {
 }
 
 /// `[checks]`: after a turn that edited files, Rocinante runs the project's
+/// One `[[hooks]]` entry.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HookConfig {
+    /// When it runs: `before_tool`, `after_edit` or `turn_end`.
+    pub on: HookEvent,
+    /// Run through the shell in the project folder. `{path}` becomes the
+    /// file the call is about, quoted.
+    pub command: String,
+    /// `after_edit`: only files matching this glob (`*.ts`, `src/**/*.rs`).
+    /// `before_tool`: only tools matching it (`bash`, `{edit,write}`,
+    /// `mcp__*`). Leave it out to run for all.
+    #[serde(default, rename = "match")]
+    pub matches: Option<String>,
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_secs: u64,
+    /// Set by the loader: this hook came from the project's config.
+    #[serde(skip)]
+    pub from_project: bool,
+}
+
+fn default_hook_timeout() -> u64 {
+    30
+}
+
+/// When a hook runs.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    /// Before a tool call runs; a non-zero exit blocks it.
+    BeforeTool,
+    /// After `edit` or `write` changed a file.
+    AfterEdit,
+    /// When your turn ends.
+    TurnEnd,
+}
+
+impl HookEvent {
+    pub fn name(self) -> &'static str {
+        match self {
+            HookEvent::BeforeTool => "before_tool",
+            HookEvent::AfterEdit => "after_edit",
+            HookEvent::TurnEnd => "turn_end",
+        }
+    }
+}
+
 /// check itself and hands any errors back to the model, so a weak model
 /// can't skip it or claim it passed.
 #[derive(Debug, Clone, Deserialize, Serialize)]

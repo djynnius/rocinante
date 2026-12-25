@@ -9,7 +9,7 @@ mod traits;
 mod write;
 
 pub use bash::BashTool;
-pub(crate) use bash::{kill_tree, shell_command};
+pub(crate) use bash::{kill_tree, shell_command, shell_quote};
 pub use edit::EditTool;
 pub use glob::{GlobTool, list_project_paths};
 pub use grep::GrepTool;

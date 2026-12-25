@@ -161,13 +161,7 @@ pub(crate) fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         // Prefer Git Bash when present; fall back to PowerShell.
-        let git_bash = [
-            "C:\\Program Files\\Git\\bin\\bash.exe",
-            "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
-        ]
-        .iter()
-        .find(|p| std::path::Path::new(p).exists());
-        match git_bash {
+        match windows_git_bash() {
             Some(bash) => {
                 let mut cmd = Command::new(bash);
                 cmd.arg("-c").arg(command);
@@ -180,6 +174,26 @@ pub(crate) fn shell_command(command: &str) -> Command {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_git_bash() -> Option<&'static str> {
+    [
+        "C:\\Program Files\\Git\\bin\\bash.exe",
+        "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).exists())
+}
+
+/// `text` as one word for the shell [`shell_command`] runs: single quotes,
+/// escaped the way bash (or PowerShell, its fallback on Windows) reads them.
+pub(crate) fn shell_quote(text: &str) -> String {
+    #[cfg(windows)]
+    if windows_git_bash().is_none() {
+        return format!("'{}'", text.replace('\'', "''"));
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 pub(crate) async fn kill_tree(child: &mut tokio::process::Child) {

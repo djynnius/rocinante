@@ -231,6 +231,7 @@ fn activity(name: &str, summary: &str) -> String {
         "grep" | "glob" | "ls" | "lsp" => "searching the code".into(),
         "bash" => "running a command".into(),
         "check" => "checking the project".into(),
+        "hook" => "running your hook".into(),
         "browser" => "looking at the page".into(),
         "web_fetch" | "web_search" | "fetch" | "websearch" => "reading up on the web".into(),
         "task" => "waiting on a crew member".into(),

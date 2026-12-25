@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Hooks** (`[[hooks]]`): your own commands at three points of a turn.
+  - `before_tool` runs before a tool call; a non-zero exit blocks it, and
+    what the hook printed goes to the model as the reason.
+  - `after_edit` runs after `edit` or `write` changed a file, for a
+    formatter or linter. A failure goes back to the model, and a hook that
+    changed the file tells the model to read it again.
+  - `turn_end` runs when your turn ends, for a desktop notification, say.
+
+  `match` narrows a hook to files or tools, `{path}` and `ROCINANTE_*`
+  variables pass the details, and JSON on stdin passes the rest. Hooks run
+  in every mode, turbo included, and for crew members too. A project's
+  hooks run only once it's trusted, after yours, with a startup notice
+  naming them.
+
 ## [1.14.2] — 2026-12-25
 
 In a project you haven't trusted, Rocinante reads and updates only the

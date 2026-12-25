@@ -128,6 +128,8 @@ Full documentation: **[djynnius.github.io/rocinante](https://djynnius.github.io/
   even in auto mode
 - **Reads AGENTS.md and CLAUDE.md** in projects you trust, so a repo's own
   agent instructions apply
+- **Hooks**: run your own commands before a tool call (and block it),
+  after an edit (a formatter), or when a turn ends (a notification)
 - **Scrutiny**: before a substantial answer reaches you, a critic (the main
   model, or a stronger one you pin with `/scrutiny model`) checks it against
   your ask and the evidence in tool results and sends concrete defects back

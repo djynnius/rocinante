@@ -736,6 +736,12 @@ command = "make check"    # optional; unset = detected from the files edited
 fix_rounds = 2            # times failing errors go back to the model
 timeout_secs = 300        # a check that runs out of time counts as not run
 
+[[hooks]]                 # see Hooks; as many as you like
+on = "after_edit"         # before_tool | after_edit | turn_end
+command = "npx prettier --write {path}"
+match = "*.{ts,tsx,css}"  # optional: files (after_edit) or tool names (before_tool)
+timeout_secs = 30         # default
+
 [skills]
 # ~/.claude/skills, ~/.claude/plugins, and <project>/.claude/skills are
 # scanned automatically; extra_dirs adds any other folder (restart to apply)
@@ -1388,6 +1394,62 @@ the turn, whichever way the model tries next; your next message starts
 fresh. After any "no", the model is told the action was not done and not to
 make the same change another way.
 
+## Hooks
+
+Hooks run your own commands at three points of a turn. Add as many
+`[[hooks]]` entries as you like to `~/.rocinante/config.toml`:
+
+```toml
+# Tidy each file the model edits.
+[[hooks]]
+on = "after_edit"
+command = "npx prettier --write {path}"
+match = "*.{ts,tsx,css}"
+
+# Your own rule: no npm in this project.
+[[hooks]]
+on = "before_tool"
+match = "bash"
+command = '''
+case "$ROCINANTE_COMMAND" in
+  npm\ *) echo "Use pnpm here, not npm." >&2; exit 1 ;;
+esac
+'''
+
+# A desktop notification when a turn ends (macOS; notify-send on Linux).
+[[hooks]]
+on = "turn_end"
+command = '''osascript -e 'display notification "Rocinante is done" with title "Rocinante"' '''
+```
+
+| `on` | Runs | What happens |
+|---|---|---|
+| `before_tool` | before a tool call, once the deny rules let it through (and before any permission question) | exit 0 lets it run. Any other exit blocks it, and what the hook printed goes to the model as the reason. A hook that can't finish (not found, out of time) blocks it too. |
+| `after_edit` | after `edit` or `write` changed a file | shows as a `hook` step. If it fails, its output goes back to the model with the edit's result. If it changed the file (a formatter), the model is told to read the file again before editing it. Files changed by `bash` don't count. |
+| `turn_end` | when your turn ends: done, cancelled or failed | only a failure is shown, as a notice. Crew and subagent turns don't count. |
+
+- **`match`** is a glob. For `after_edit` it's matched against the file's
+  path and name (`*.rs`, `src/**`). For `before_tool` it's matched against
+  the tool's name (`bash`, `{edit,write}`, `mcp__*`). Leave it out to match
+  everything.
+- **What a hook is told.** It runs through the shell (bash; Git Bash or
+  PowerShell on Windows) in the project folder. `{path}` in the command
+  becomes the file, quoted. The variables are `ROCINANTE_HOOK`,
+  `ROCINANTE_PROJECT`, `ROCINANTE_TOOL`, `ROCINANTE_PATH`,
+  `ROCINANTE_COMMAND` (a `bash` call's command) and `ROCINANTE_TURN`
+  (`done`, `cancelled` or `failed`). The same details, plus the call's
+  arguments and the turn's reply, arrive as JSON on stdin.
+- **Every mode.** Hooks are yours, not the model's, so they run in every
+  mode, turbo included, and for crew members and subagents too. Each has
+  `timeout_secs` (default 30), and a turn you cancel stops its
+  `before_tool` and `after_edit` hooks.
+- **Projects.** A project's own `[[hooks]]` run only once you `/trust` it:
+  a cloned repo's hooks would be its commands running on your machine. A
+  trusted project's hooks run after yours, never instead of them, and a
+  startup notice names them.
+- **Mistakes.** A hook whose `match` isn't a valid glob is left out, with a
+  startup notice. A typo in `on` is a config error.
+
 ## Scrutiny
 
 With critical thinking on, before an answer reaches you a **critic** reads
@@ -1534,7 +1596,7 @@ its security-relevant keys, keeping only the harmless ones:
 | `[providers]`, `[mcp]`, `[lsp]`, `[agents]`, `[decisions]` | `[models]`, `[brainbox]`, `[context]` |
 | `[scrutiny]`/`[verification]` (`check_command` runs a shell command) | `[learning]`, `[crew]` |
 | `[toolbox]` (its `dir` goes on PATH; `tools` name downloads) | `permissions.deny` (only restricts) |
-| `[browser]` (its `path` names a program to run) | |
+| `[browser]` (its `path` names a program to run), `[[hooks]]` (commands to run) | |
 | `permissions.allow`, `permissions.guards`, `skills.extra_dirs`, `checks.command` | rest of `[defaults]`, `[skills]`, `[checks]` |
 | `defaults.mode` (could force `auto`), `defaults.model` (could pick a paid model to start on) | |
 | `defaults.local_model_dir`, and any `[models]` entry that loads a local GGUF (llama.cpp parses the file in-process) | |

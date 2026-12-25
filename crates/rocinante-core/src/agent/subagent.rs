@@ -272,7 +272,8 @@ pub(crate) fn build_subagent(
         events,
         router,
     )
-    .with_checks(super::checks::Checks::from_config(config));
+    .with_checks(super::checks::Checks::from_config(config))
+    .with_hooks(super::hooks::Hooks::from_config(config));
     if let Some(s) = scheduler {
         agent = agent.with_scheduler(Arc::clone(s));
     }
