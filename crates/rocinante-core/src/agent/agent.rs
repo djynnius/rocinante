@@ -399,12 +399,29 @@ impl Agent {
         true
     }
 
+    /// A call that ends before it runs (refused, blocked, cancelled) is
+    /// shown like one that ran: what it was, then why it stopped. Without
+    /// the start, a frontend has no line to put the reason on.
+    fn stopped(&self, call: &ToolCall, name: &str, summary: &str, why: String) {
+        self.events.send(AgentEvent::ToolCallStarted {
+            call_id: call.id.clone(),
+            name: name.to_string(),
+            summary: summary.to_string(),
+        });
+        self.events.send(AgentEvent::ToolFinished {
+            call_id: call.id.clone(),
+            output_preview: why,
+            is_error: true,
+        });
+    }
+
     /// A whole-file `write` from an out-of-date copy would erase someone
     /// else's change: refused, with what to do instead.
     fn stale_write(
         &self,
         tool: &dyn crate::tools::Tool,
         call: &ToolCall,
+        summary: &str,
         ctx: &ToolCtx,
     ) -> Option<Message> {
         if tool.name() != "write" {
@@ -414,11 +431,12 @@ impl Agent {
         if !self.seen.changed_since_seen(&ctx.resolve(path)) {
             return None;
         }
-        self.events.send(AgentEvent::ToolFinished {
-            call_id: call.id.clone(),
-            output_preview: format!("not written: {path} changed since it was read"),
-            is_error: true,
-        });
+        self.stopped(
+            call,
+            tool.name(),
+            summary,
+            format!("not written: {path} changed since it was read"),
+        );
         Some(Message::tool_result(
             &call.id,
             format!("ERROR: {}", SeenFiles::refusal(path)),
@@ -1985,6 +2003,7 @@ impl Agent {
     /// message (errors and denials become tool results the model can react to).
     async fn execute_call(&self, call: &ToolCall) -> Message {
         let Some(tool) = self.tools.get(&call.name).cloned() else {
+            self.stopped(call, &call.name, &call.name, "unknown tool".into());
             return Message::tool_result(
                 &call.id,
                 format!(
@@ -2013,7 +2032,7 @@ impl Agent {
         };
 
         // Refused before anyone is asked about it.
-        if let Some(refused) = self.stale_write(tool.as_ref(), call, &ctx) {
+        if let Some(refused) = self.stale_write(tool.as_ref(), call, &summary, &ctx) {
             return refused;
         }
 
@@ -2075,20 +2094,17 @@ impl Agent {
                 .chars()
                 .take(160)
                 .collect::<String>();
-            self.events.send(AgentEvent::ToolFinished {
-                call_id: call.id.clone(),
-                output_preview: format!("blocked by your hook: {said}"),
-                is_error: true,
-            });
+            self.stopped(
+                call,
+                tool.name(),
+                &summary,
+                format!("blocked by your hook: {said}"),
+            );
             return Message::tool_result(&call.id, reason);
         }
         match decision {
             Decision::Deny { reason } => {
-                self.events.send(AgentEvent::ToolFinished {
-                    call_id: call.id.clone(),
-                    output_preview: format!("denied: {reason}"),
-                    is_error: true,
-                });
+                self.stopped(call, tool.name(), &summary, format!("denied: {reason}"));
                 return Message::tool_result(&call.id, format!("Permission denied: {reason}"));
             }
             Decision::Ask => {
@@ -2111,11 +2127,7 @@ impl Agent {
                         if let Some(file) = &config_file {
                             self.permissions.decline_config(file);
                         }
-                        self.events.send(AgentEvent::ToolFinished {
-                            call_id: call.id.clone(),
-                            output_preview: "denied by user".into(),
-                            is_error: true,
-                        });
+                        self.stopped(call, tool.name(), &summary, "denied by user".into());
                         return Message::tool_result(
                             &call.id,
                             "The user declined this action, so it was NOT done. Do not make the same change another way, such as with bash. Tell the user it was not done, then ask how to proceed or go on with the rest of the task.",
@@ -2138,14 +2150,10 @@ impl Agent {
         // change this very file: so the stale check again.
         if matches!(tool.kind(), ToolKind::Edit | ToolKind::Execute) {
             if !self.hold_write_gate().await {
-                self.events.send(AgentEvent::ToolFinished {
-                    call_id: call.id.clone(),
-                    output_preview: "cancelled".into(),
-                    is_error: true,
-                });
+                self.stopped(call, tool.name(), &summary, "cancelled".into());
                 return Message::tool_result(&call.id, "Cancelled before it ran.");
             }
-            if let Some(refused) = self.stale_write(tool.as_ref(), call, &ctx) {
+            if let Some(refused) = self.stale_write(tool.as_ref(), call, &summary, &ctx) {
                 return refused;
             }
         }
@@ -2254,11 +2262,12 @@ impl Agent {
         if approved {
             return None;
         }
-        self.events.send(AgentEvent::ToolFinished {
-            call_id: call.id.clone(),
-            output_preview: "blocked by pre-action review".into(),
-            is_error: true,
-        });
+        self.stopped(
+            call,
+            tool.name(),
+            summary,
+            "blocked by pre-action review".into(),
+        );
         Some(Message::tool_result(
             &call.id,
             format!(
@@ -4583,7 +4592,7 @@ mod tests {
             shared: Arc::clone(&gate),
             seen: Arc::clone(&seen),
         }));
-        let (agent, _rx) =
+        let (agent, mut rx) =
             scripted_agent(provider, tools, dir.path(), Mode::Plan, Default::default());
         let mut agent = agent.with_write_gate(Arc::clone(&gate), "main");
         agent.submit("go").await.unwrap();
@@ -4592,6 +4601,32 @@ mod tests {
             "plan mode wrote nothing"
         );
         assert_eq!(*seen.lock().unwrap(), [(None, true)], "and held nothing");
+        // The refused call still shows what it was, then why.
+        let (summary, why) = stopped_call(&drain(&mut rx), "write").expect("shown");
+        assert!(summary.contains("out.txt"), "{summary}");
+        assert!(why.starts_with("denied: "), "{why}");
+    }
+
+    /// The summary of the `name` call that ended before it ran, and why it
+    /// stopped: its start comes right before its error.
+    fn stopped_call(events: &[AgentEvent], name: &str) -> Option<(String, String)> {
+        events.windows(2).find_map(|pair| match pair {
+            [
+                AgentEvent::ToolCallStarted {
+                    call_id,
+                    name: called,
+                    summary,
+                },
+                AgentEvent::ToolFinished {
+                    call_id: finished,
+                    output_preview,
+                    is_error: true,
+                },
+            ] if called == name && call_id == finished => {
+                Some((summary.clone(), output_preview.clone()))
+            }
+            _ => None,
+        })
     }
 
     #[tokio::test]
@@ -4794,9 +4829,9 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e,
             AgentEvent::ToolCallStarted { name, summary, .. }
                 if name == "hook" && summary == "hook: printf tidy > 'out.txt'")));
-        assert!(events.iter().any(|e| matches!(e,
-            AgentEvent::ToolFinished { output_preview, is_error: true, .. }
-                if output_preview == "blocked by your hook: use pnpm here")));
+        let (summary, why) = stopped_call(&events, "bash").expect("the blocked call shows");
+        assert!(summary.contains("npm install"), "{summary}");
+        assert_eq!(why, "blocked by your hook: use pnpm here");
     }
 
     #[cfg(unix)]

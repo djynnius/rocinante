@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A call stopped before it ran now shows which call it was: `⏺ bash: npm
+  install` and then `✗ denied: blocked by deny rule …`. That covers a deny
+  rule, your hook, your "no", the pre-action review, a `write` from an
+  out-of-date copy, an unknown tool, and Esc while waiting for the file
+  turn. Line mode used to show only the reason, the TUI showed nothing at
+  all, and crew task cards showed the reason without the call.
+
 ## [1.17.0] — 2026-12-25
 
 Crew members that change files now work in their own copies of the

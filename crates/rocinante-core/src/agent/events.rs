@@ -33,6 +33,9 @@ pub enum AgentEvent {
     Thinking {
         delta: String,
     },
+    /// A call the model made, about to run. One that ends before it runs
+    /// (refused, blocked, cancelled) is sent too, its `ToolFinished` right
+    /// after saying why, so every frontend names what was stopped.
     ToolCallStarted {
         call_id: String,
         name: String,
