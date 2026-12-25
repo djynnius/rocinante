@@ -427,6 +427,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // only the tests that run a shell
     fn events() -> (EventSender, tokio::sync::broadcast::Receiver<AgentEvent>) {
         let (tx, rx) = tokio::sync::broadcast::channel(64);
         (EventSender::new(tx), rx)
