@@ -151,7 +151,7 @@ impl Tool for BashTool {
     }
 }
 
-fn shell_command(command: &str) -> Command {
+pub(crate) fn shell_command(command: &str) -> Command {
     #[cfg(unix)]
     {
         let mut cmd = Command::new("bash");
@@ -182,7 +182,7 @@ fn shell_command(command: &str) -> Command {
     }
 }
 
-async fn kill_tree(child: &mut tokio::process::Child) {
+pub(crate) async fn kill_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         // Negative pid = the whole process group we created with process_group(0).

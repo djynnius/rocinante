@@ -25,6 +25,12 @@ pub struct Config {
     /// `[learning]`: global learned rules/preferences.
     #[serde(default)]
     pub learning: LearningConfig,
+    /// `[checks]`: the project check Rocinante runs itself at the end of a
+    /// turn that edited files (`cargo check`, `go build`, `tsc`, a Python
+    /// syntax check, or your own `command`), handing errors back to the
+    /// model to fix.
+    #[serde(default)]
+    pub checks: ChecksConfig,
     /// `[scrutiny]` (formerly `[verification]`): a critic reviews answers
     /// and completed work before the user sees them.
     #[serde(default, alias = "verification")]
@@ -57,6 +63,11 @@ pub struct Config {
     /// tell the user what was ignored and suggest `/trust`.
     #[serde(skip)]
     pub untrusted_stripped: Vec<String>,
+    /// Whether this project is trusted (`/trust`). Not persisted; set at
+    /// load time. The end-of-turn check runs the project's own build
+    /// scripts, so outside auto and turbo it needs trust or an allow rule.
+    #[serde(skip)]
+    pub project_trusted: bool,
     /// API providers switched off at load because their credentials are
     /// missing: provider name -> why (e.g. "`NVIDIA_API_KEY` is not set").
     /// Their models are left out of model lists and fail to resolve with a
@@ -114,6 +125,15 @@ pub struct Defaults {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_profile: Option<crate::ram::RamProfile>,
+    /// Instruction files a project keeps for coding agents, read from the
+    /// project root into the system prompt when the project is trusted.
+    /// Plain file names only; `[]` reads none.
+    #[serde(default = "default_instruction_files")]
+    pub instruction_files: Vec<String>,
+}
+
+fn default_instruction_files() -> Vec<String> {
+    vec!["AGENTS.md".into(), "CLAUDE.md".into()]
 }
 
 impl Default for Defaults {
@@ -130,6 +150,7 @@ impl Default for Defaults {
             mouse: true,
             local_model_dir: None,
             ram_profile: None,
+            instruction_files: default_instruction_files(),
         }
     }
 }
@@ -400,6 +421,33 @@ pub struct PermissionsConfig {
     pub allow: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+    /// `[permissions.guards]`: built-in guards, on by default.
+    #[serde(default)]
+    pub guards: GuardsConfig,
+}
+
+/// Two moves a small model makes to get past a failing check instead of
+/// fixing it. Each guard can be switched off in your own config.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardsConfig {
+    /// Block commands that skip the project's git hooks (`--no-verify`,
+    /// `core.hooksPath`, `HUSKY=0`), in every mode, turbo included.
+    #[serde(default = "default_true")]
+    pub git_hooks: bool,
+    /// Editing linter or formatter config asks first, in auto mode too
+    /// (turbo asks nothing).
+    #[serde(default = "default_true")]
+    pub lint_config: bool,
+}
+
+impl Default for GuardsConfig {
+    fn default() -> Self {
+        Self {
+            git_hooks: true,
+            lint_config: true,
+        }
+    }
 }
 
 /// One MCP server. Exactly one of `command` (stdio child process) or `url`
@@ -532,6 +580,47 @@ impl Default for LearningConfig {
             enabled: true,
             update_every_turns: default_learning_update_every_turns(),
             model: None,
+        }
+    }
+}
+
+/// `[checks]`: after a turn that edited files, Rocinante runs the project's
+/// check itself and hands any errors back to the model, so a weak model
+/// can't skip it or claim it passed.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChecksConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Run this instead of the detected checks (through the shell, in the
+    /// project directory). A trusted key: an untrusted project's config
+    /// can't set it.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// How many times failing errors go back to the model before Rocinante
+    /// stops and tells you. 0 reports the result without a fix pass.
+    #[serde(default = "default_check_fix_rounds")]
+    pub fix_rounds: u32,
+    /// Per check run; a check that runs out of time counts as not run.
+    #[serde(default = "default_check_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_check_fix_rounds() -> u32 {
+    2
+}
+
+fn default_check_timeout_secs() -> u64 {
+    300
+}
+
+impl Default for ChecksConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command: None,
+            fix_rounds: default_check_fix_rounds(),
+            timeout_secs: default_check_timeout_secs(),
         }
     }
 }

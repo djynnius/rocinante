@@ -103,6 +103,12 @@ pub struct Scrutiny {
 }
 
 impl Scrutiny {
+    /// Whether the work review runs its own `check_command`, which makes
+    /// the end-of-turn check redundant.
+    pub fn runs_check_command(&self) -> bool {
+        self.work && self.check_command.is_some()
+    }
+
     pub fn from_config(config: &ScrutinyConfig, critic: Option<CriticModel>, cwd: PathBuf) -> Self {
         Self {
             answers: if config.enabled {

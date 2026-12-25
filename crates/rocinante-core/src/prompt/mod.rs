@@ -156,6 +156,14 @@ pub fn pilot_section(content: &str) -> String {
     format!("\n\nProject instructions (from .rocinante/PILOT.md — follow these):\n{content}")
 }
 
+/// System-prompt section for an instruction file the project keeps for
+/// coding agents in general (AGENTS.md, CLAUDE.md).
+pub fn instructions_section(name: &str, content: &str) -> String {
+    format!(
+        "\n\nProject instructions (from {name}, written by the project for coding agents — follow them; tool names in them may differ from yours):\n{content}"
+    )
+}
+
 /// Start of the injected BRAINBOX section — the anchor `/clear --all` uses to
 /// strip memory from a live system prompt. Kept as a prefix of the section
 /// text so the two can't drift.

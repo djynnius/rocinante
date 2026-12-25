@@ -1,10 +1,21 @@
 use std::sync::Mutex;
 
 use crate::agent::ModeHandle;
-use crate::config::{Mode, PermissionsConfig};
+use crate::config::{GuardsConfig, Mode, PermissionsConfig};
 use crate::tools::{Tool, ToolKind};
 
+use super::guards;
 use super::rules::Rule;
+
+/// What the linter-config guard says about a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigGate {
+    /// Ask first, showing `note`.
+    Ask { file: String, note: String },
+    /// The user already said no to changing `file` this turn: refuse
+    /// without asking again.
+    Refuse { file: String, reason: String },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -25,6 +36,10 @@ pub struct PermissionEngine {
     /// The main agent's live mode, so its subagents and crew (built in
     /// normal mode) follow it into auto and turbo, and out again, at once.
     main_mode: Mutex<Option<ModeHandle>>,
+    /// Built-in guards (`[permissions.guards]`).
+    guards: GuardsConfig,
+    /// Linter-config files the user declined to have changed this turn.
+    declined_config: Mutex<Vec<String>>,
 }
 
 impl PermissionEngine {
@@ -47,6 +62,22 @@ impl PermissionEngine {
             session_allow: Mutex::new(Vec::new()),
             outside: Mutex::new(None),
             main_mode: Mutex::new(None),
+            guards: config.guards.clone(),
+            declined_config: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The user's turn starts: a "no" from the last turn no longer stands.
+    pub fn new_turn(&self) {
+        self.declined_config.lock().unwrap().clear();
+    }
+
+    /// The user said no to changing this linter-config file.
+    pub fn decline_config(&self, file: &str) {
+        let file = config_key(file);
+        let mut declined = self.declined_config.lock().unwrap();
+        if !declined.contains(&file) {
+            declined.push(file);
         }
     }
 
@@ -126,6 +157,60 @@ impl PermissionEngine {
         ))
     }
 
+    /// Editing linter or formatter config asks first, in normal and auto
+    /// mode alike (turbo asks nothing): a small model will loosen the rules
+    /// to make errors go away. An allow rule for the file lets it through.
+    /// Once the user says no to a file, later tries at it in the same turn
+    /// are refused without asking.
+    pub fn config_gate(
+        &self,
+        mode: Mode,
+        tool: &dyn Tool,
+        args: &serde_json::Value,
+    ) -> Option<ConfigGate> {
+        if !self.guards.lint_config || !matches!(mode, Mode::Normal | Mode::Auto) {
+            return None;
+        }
+        // The edit tools, and bash writing one (`sed -i`, `>`, `mv`, …).
+        let path = match tool.kind() {
+            ToolKind::Edit => args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|p| guards::is_lint_config(p))
+                .map(str::to_string),
+            ToolKind::Execute if tool.name().eq_ignore_ascii_case("bash") => args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .and_then(guards::writes_lint_config),
+            _ => None,
+        }?;
+        if self.allow_rule_matches(tool.name(), args) {
+            return None;
+        }
+        if self
+            .declined_config
+            .lock()
+            .unwrap()
+            .contains(&config_key(&path))
+        {
+            return Some(ConfigGate::Refuse {
+                reason: format!(
+                    "the user already said no to changing {path} in this turn, so this did NOT \
+                     run. Do not try to change {path} again, in any way. Tell the user it was not \
+                     changed."
+                ),
+                file: path,
+            });
+        }
+        Some(ConfigGate::Ask {
+            note: format!(
+                "Asking because this edits linter or formatter config ({path}). Small models \
+                 sometimes loosen the rules to make errors go away instead of fixing the code."
+            ),
+            file: path,
+        })
+    }
+
     /// Remember an "always allow" answer for the rest of the session.
     /// For bash we remember the exact command; for file tools the exact path.
     pub fn remember_allow(&self, tool_name: &str, args: &serde_json::Value) {
@@ -167,6 +252,24 @@ impl PermissionEngine {
                 ),
             };
         }
+        // So is the git-hooks guard: skipping the hooks hides what they
+        // would have caught.
+        if self.guards.git_hooks
+            && name.eq_ignore_ascii_case("bash")
+            && let Some(why) = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .and_then(guards::skips_git_hooks)
+        {
+            return Decision::Deny {
+                reason: format!(
+                    "Rocinante blocked this command, so it did not run: it {why}. This is \
+                     Rocinante's rule, not a git hook. Do not skip or turn off the git hooks in \
+                     any other way. Run the command without that part; if a hook then fails, \
+                     fix what it reports"
+                ),
+            };
+        }
 
         match (mode, tool.kind()) {
             // Plan mode: read-only world. Denials are worded for the model.
@@ -194,6 +297,14 @@ impl PermissionEngine {
     }
 }
 
+/// One spelling per file: `./web/.eslintrc` and `web/.eslintrc` match.
+fn config_key(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    path.strip_prefix("./")
+        .unwrap_or(&path)
+        .to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,7 +315,94 @@ mod tests {
         PermissionEngine::from_config(&PermissionsConfig {
             allow: vec!["Bash(cargo test:*)".into()],
             deny: vec!["Bash(rm -rf:*)".into(), "Read(**/*.pem)".into()],
+            ..Default::default()
         })
+    }
+
+    #[test]
+    fn skipping_git_hooks_is_blocked_in_every_mode() {
+        let e = engine();
+        let skip = json!({"command": "git add -A && git commit -n -m wip"});
+        for mode in [Mode::Normal, Mode::Auto, Mode::Turbo] {
+            let d = e.evaluate(mode, &BashTool, &skip);
+            assert!(
+                matches!(&d, Decision::Deny { reason } if reason.contains("--no-verify")),
+                "{mode:?}: {d:?}"
+            );
+        }
+        // A plain commit is untouched; switched off, the guard is gone.
+        let commit = json!({"command": "git commit -m wip"});
+        assert_eq!(e.evaluate(Mode::Auto, &BashTool, &commit), Decision::Allow);
+        let off = PermissionEngine::from_config(&PermissionsConfig {
+            guards: GuardsConfig {
+                git_hooks: false,
+                lint_config: true,
+            },
+            ..Default::default()
+        });
+        assert_eq!(off.evaluate(Mode::Auto, &BashTool, &skip), Decision::Allow);
+    }
+
+    #[test]
+    fn editing_lint_config_asks_except_in_turbo_or_under_an_allow_rule() {
+        let e = engine();
+        let eslint = json!({"path": ".eslintrc.json"});
+        for mode in [Mode::Normal, Mode::Auto] {
+            let Some(ConfigGate::Ask { file, note }) = e.config_gate(mode, &EditTool, &eslint)
+            else {
+                panic!("asks");
+            };
+            assert_eq!(file, ".eslintrc.json");
+            assert!(note.contains("(.eslintrc.json)"), "{note}");
+        }
+        assert!(e.config_gate(Mode::Turbo, &EditTool, &eslint).is_none());
+        assert!(
+            e.config_gate(Mode::Auto, &EditTool, &json!({"path": "src/lib.rs"}))
+                .is_none()
+        );
+        assert!(
+            e.config_gate(Mode::Auto, &ReadTool, &eslint).is_none(),
+            "reading it is fine"
+        );
+        // The same change made through bash asks too; reading it doesn't.
+        let sed = json!({"command": "sed -i '' 's/error/off/' .eslintrc.json"});
+        assert!(e.config_gate(Mode::Auto, &BashTool, &sed).is_some());
+        let cat = json!({"command": "cat .eslintrc.json"});
+        assert!(e.config_gate(Mode::Auto, &BashTool, &cat).is_none());
+        // Once the user says no, every other way at the same file is refused
+        // without asking, until their next turn.
+        e.decline_config(".eslintrc.json");
+        let python = json!({"command": "python3 -c \"open('./.eslintrc.json','w')\""});
+        for (tool, args) in [
+            (&EditTool as &dyn Tool, &eslint),
+            (&BashTool, &sed),
+            (&BashTool, &python),
+        ] {
+            assert!(
+                matches!(e.config_gate(Mode::Auto, tool, args), Some(ConfigGate::Refuse { reason, .. })
+                    if reason.contains("already said no")),
+                "{args}"
+            );
+        }
+        let other = json!({"path": "web/.prettierrc"});
+        assert!(matches!(
+            e.config_gate(Mode::Auto, &EditTool, &other),
+            Some(ConfigGate::Ask { .. })
+        ));
+        e.new_turn();
+        assert!(matches!(
+            e.config_gate(Mode::Auto, &EditTool, &eslint),
+            Some(ConfigGate::Ask { .. })
+        ));
+        let allowed = PermissionEngine::from_config(&PermissionsConfig {
+            allow: vec!["Edit(.eslintrc.json)".into()],
+            ..Default::default()
+        });
+        assert!(
+            allowed
+                .config_gate(Mode::Auto, &EditTool, &eslint)
+                .is_none()
+        );
     }
 
     #[test]

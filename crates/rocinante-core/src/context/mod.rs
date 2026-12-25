@@ -184,7 +184,7 @@ impl ContextManager {
     /// own history drops load-bearing detail without structure to fill in.
     pub fn summarize_prompt(original_goal: &str, transcript: &str) -> String {
         format!(
-            r#"Summarize this coding-session transcript so the session can continue from the summary alone. Fill in every section. Keep exact file paths, command lines, and error messages verbatim — never paraphrase an identifier. Do NOT reproduce tool output bodies (file contents, command output, diffs); extract only the conclusion each output led to. Drop dead ends and abandoned explorations unless they produced a constraint worth remembering.
+            r#"Summarize this coding-session transcript so the session can continue from the summary alone. Fill in every section. Keep exact file paths, command lines, and error messages verbatim — never paraphrase an identifier. Do NOT reproduce tool output bodies (file contents, command output, diffs); extract only the conclusion each output led to. Keep every approach that failed, with the reason, so it is not tried again; leave out other dead ends.
 
 ORIGINAL GOAL:
 {original_goal}
@@ -195,8 +195,9 @@ TRANSCRIPT:
 Respond in exactly this format:
 FILES TOUCHED: <paths and what changed in each>
 DECISIONS: <choices made and why>
+TRIED AND FAILED: <each approach that did not work: what was tried and why it failed, with the exact error. One line each. Write "none" if nothing failed>
 CONSTRAINTS & GOTCHAS: <requirements, invariants, environment limits, sharp edges hit>
-STATE: <what currently works / fails, with the latest evidence>
+STATE: <what currently works / fails, with the latest evidence. Mark anything no command or test has confirmed as UNCONFIRMED>
 OPEN ITEMS: <what remains to be done, in order>"#
         )
     }
@@ -408,6 +409,10 @@ mod tests {
     fn summarize_prompt_has_new_sections() {
         let p = ContextManager::summarize_prompt("goal", "transcript");
         assert!(p.contains("CONSTRAINTS & GOTCHAS"));
+        // Failed approaches survive compaction, so they aren't retried.
+        assert!(p.contains("TRIED AND FAILED:") && p.contains("Keep every approach that failed"));
+        assert!(!p.contains("Drop dead ends"));
+        assert!(p.contains("UNCONFIRMED"));
         assert!(p.contains("Do NOT reproduce tool output"));
         assert!(p.contains("verbatim"));
     }

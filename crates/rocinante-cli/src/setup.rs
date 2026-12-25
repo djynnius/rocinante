@@ -291,6 +291,39 @@ pub async fn build(
         breakdown.pilot = estimate_text(&section);
         system_prompt.push_str(&section);
     }
+    // AGENTS.md and friends: read only in a trusted project, since a cloned
+    // repo's instructions could steer the model.
+    let mut instructions_notice = None;
+    match load_instruction_files(
+        &cwd,
+        &config.defaults.instruction_files,
+        config.project_trusted,
+    ) {
+        InstructionFiles::Read(files) => {
+            for (name, text) in &files {
+                let section = prompt::instructions_section(name, text);
+                breakdown.instructions += estimate_text(&section);
+                system_prompt.push_str(&section);
+            }
+            breakdown.instruction_names = files
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+        InstructionFiles::Untrusted(names) => {
+            let (them, these) = if names.len() == 1 {
+                ("it", names[0].clone())
+            } else {
+                ("them", names.join(" and "))
+            };
+            instructions_notice = Some(format!(
+                "{these} not read: this project isn't trusted, and a cloned repo's instructions \
+                 could steer the model. Run /trust to read {them} (restart after)."
+            ));
+        }
+        InstructionFiles::None => {}
+    }
     // Global learned rules/preferences, injected in full (small, must be
     // followed every turn). Before BRAINBOX so a project `/clear --all`
     // leaves them intact.
@@ -387,13 +420,15 @@ pub async fn build(
         channels.router,
     )
     .with_lsp(Arc::clone(&lsp))
-    .with_scheduler(Arc::clone(&scheduler));
+    .with_scheduler(Arc::clone(&scheduler))
+    .with_checks(rocinante_core::agent::checks::Checks::from_config(config));
     agent.set_sub_model(sub_ref);
     if let Some(crew) = &crew {
         agent = agent.with_crew(Arc::clone(crew));
     }
     // Providers switched off because their API key isn't set.
     let mut notices = config.keyless_notices();
+    notices.extend(instructions_notice);
     // A one-shot aux prompt (brainbox/lessons/verifier) is ≤ ~6k tokens, so
     // an 8k window fits with room while shrinking the KV allocation 4×.
     const AUX_NUM_CTX: u32 = 8192;
@@ -644,6 +679,81 @@ fn pilot_staleness(cwd: &std::path::Path) -> Option<String> {
     }
 }
 
+/// What the project keeps for coding agents in general.
+#[derive(Debug, PartialEq)]
+enum InstructionFiles {
+    None,
+    /// (file name, text) for each file read, within the size cap.
+    Read(Vec<(String, String)>),
+    /// Found, but the project isn't trusted.
+    Untrusted(Vec<String>),
+}
+
+/// Read `[defaults] instruction_files` (AGENTS.md, CLAUDE.md) from the
+/// project root. Plain file names only. A file that is the same as one
+/// already read (a symlink, the same text) or holds only `@file` pointers
+/// (a CLAUDE.md that imports AGENTS.md) is left out. All of them together
+/// are capped, like PILOT.md.
+fn load_instruction_files(
+    cwd: &std::path::Path,
+    names: &[String],
+    trusted: bool,
+) -> InstructionFiles {
+    const CAP: usize = 8192;
+    let mut found: Vec<(String, std::path::PathBuf, String)> = Vec::new();
+    for name in names {
+        let name = name.trim();
+        if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+            continue;
+        }
+        let path = cwd.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let real = path.canonicalize().unwrap_or(path);
+        let only_pointers = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| l.trim_start().starts_with('@'));
+        let seen = found
+            .iter()
+            .any(|(_, p, t)| *p == real || t.trim() == text.trim());
+        if !only_pointers && !seen {
+            found.push((name.to_string(), real, text));
+        }
+    }
+    if found.is_empty() {
+        return InstructionFiles::None;
+    }
+    if !trusted {
+        return InstructionFiles::Untrusted(found.into_iter().map(|(n, _, _)| n).collect());
+    }
+    let mut left = CAP;
+    let mut read = Vec::new();
+    for (name, _, text) in found {
+        if left == 0 {
+            tracing::warn!("{name} not read: the instruction files are over {CAP} bytes");
+            break;
+        }
+        if text.len() <= left {
+            left -= text.len();
+            read.push((name, text));
+        } else {
+            let mut cut = left;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            left = 0;
+            let kept = format!(
+                "{}\n[{name} is cut short here; read the file for the rest]",
+                &text[..cut]
+            );
+            read.push((name, kept));
+        }
+    }
+    InstructionFiles::Read(read)
+}
+
 /// Read `.rocinante/PILOT.md` for system-prompt injection, capped so a
 /// runaway file can't eat the context budget.
 fn load_pilot(cwd: &std::path::Path) -> Option<String> {
@@ -698,6 +808,55 @@ mod tests {
         let notice = pilot_staleness(dir.path()).unwrap();
         assert!(notice.contains("Cargo.toml"), "{notice}");
         assert!(notice.contains("/init"), "{notice}");
+    }
+
+    #[test]
+    fn agent_instruction_files_are_read_only_when_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["AGENTS.md".to_string(), "CLAUDE.md".to_string()];
+        let load = |trusted| load_instruction_files(dir.path(), &names, trusted);
+        assert_eq!(load(true), InstructionFiles::None);
+        std::fs::write(
+            dir.path().join("AGENTS.md"),
+            "Run `make test` before you finish.\n",
+        )
+        .unwrap();
+        // A CLAUDE.md that only imports AGENTS.md adds nothing.
+        std::fs::write(dir.path().join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        assert_eq!(
+            load(true),
+            InstructionFiles::Read(vec![(
+                "AGENTS.md".into(),
+                "Run `make test` before you finish.\n".into()
+            )])
+        );
+        assert_eq!(
+            load(false),
+            InstructionFiles::Untrusted(vec!["AGENTS.md".into()])
+        );
+        // Its own text: both are read.
+        std::fs::write(dir.path().join("CLAUDE.md"), "Use pnpm.\n").unwrap();
+        let InstructionFiles::Read(files) = load(true) else {
+            panic!("expected both files");
+        };
+        assert_eq!(files.len(), 2);
+        // Only plain names in the project root.
+        let outside = vec!["../secret.md".to_string(), "sub/AGENTS.md".to_string()];
+        assert_eq!(
+            load_instruction_files(dir.path(), &outside, true),
+            InstructionFiles::None
+        );
+        // Over the cap, the rest is cut with a pointer to the file.
+        std::fs::write(dir.path().join("AGENTS.md"), "x".repeat(10_000)).unwrap();
+        let InstructionFiles::Read(files) = load(true) else {
+            panic!("expected AGENTS.md");
+        };
+        assert_eq!(files.len(), 1, "nothing left for CLAUDE.md");
+        assert!(
+            files[0]
+                .1
+                .ends_with("[AGENTS.md is cut short here; read the file for the rest]")
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,16 +17,18 @@ use crate::brainbox::Brainbox;
 use crate::config::Mode;
 use crate::context::{ContextManager, ContextPlan};
 use crate::lessons::Lessons;
-use crate::permissions::{Decision, PermissionEngine};
+use crate::permissions::{ConfigGate, Decision, PermissionEngine};
 use crate::scheduler::{ModelRef, Permit, Scheduler};
 use crate::scrutiny::{self, CriticTarget, ReviewInput, Scrutiny, Verdict};
 use crate::session::{Record, SessionStore};
 use crate::tools::repair::{self, Validation};
 use crate::tools::{ToolCtx, ToolKind, ToolRegistry};
 
+use super::checks::{self, Check, Checks, Outcome};
 use super::events::{
     AgentEvent, EventSender, PermissionDecision, ReplyRouter, SLOT_WAIT_TAG, ScrutinyKind,
 };
+use super::repeats::{self, Repeat, Repeats};
 
 /// Static configuration for one agent instance.
 pub struct AgentSettings {
@@ -78,6 +81,8 @@ struct LoopOutcome {
     final_text: String,
     did_work: bool,
     iterations: u32,
+    /// Files the edit tools touched, for the end-of-turn check.
+    edited: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +93,9 @@ pub enum AgentError {
     Cancelled,
     #[error("iteration limit ({0}) reached")]
     IterationLimit(u32),
+    /// The model kept making the same call and getting the same result.
+    #[error("the model made the same `{tool}` call {times} times")]
+    Repeating { tool: String, times: usize },
 }
 
 /// How many schema-invalid tool-call rounds we tolerate per turn before
@@ -187,6 +195,14 @@ pub struct Agent {
     pending_compaction: Arc<Mutex<Option<PendingCompaction>>>,
     /// At most one proactive summarization at a time.
     proactive_in_flight: Arc<AtomicBool>,
+    /// The end-of-turn project check; None = off (tests, or
+    /// `[checks] enabled = false`).
+    checks: Option<Checks>,
+    /// The check failure the model last left in place, so the same errors
+    /// aren't sent back every turn.
+    known_failure: Option<String>,
+    /// "Not checked: the project isn't trusted" is said once.
+    check_trust_noticed: bool,
 }
 
 impl Agent {
@@ -238,6 +254,9 @@ impl Agent {
             messages_generation: 0,
             pending_compaction: Arc::new(Mutex::new(None)),
             proactive_in_flight: Arc::new(AtomicBool::new(false)),
+            checks: None,
+            known_failure: None,
+            check_trust_noticed: false,
         };
         agent.base_keep_alive = agent.settings.params.keep_alive.clone();
         let system = Message::system(agent.settings.system_prompt.clone());
@@ -247,6 +266,12 @@ impl Agent {
 
     pub fn with_brainbox(mut self, brainbox: Brainbox) -> Self {
         self.brainbox = Some(brainbox);
+        self
+    }
+
+    /// Run the project's check at the end of a turn that edited files.
+    pub fn with_checks(mut self, checks: Option<Checks>) -> Self {
+        self.checks = checks;
         self
     }
 
@@ -612,6 +637,10 @@ impl Agent {
         self.cancel = CancellationToken::new();
         *self.cancel_slot.lock().unwrap() = self.cancel.clone();
         self.events.send(AgentEvent::TurnStarted { turn_id });
+        // A new message from the user: last turn's "no" no longer stands.
+        if self.settings.depth == 0 {
+            self.permissions.new_turn();
+        }
         // Turn boundary housekeeping: splice in any background summary, then
         // stub aged-out tool results — but only under context pressure, so
         // history stays byte-stable and Ollama's KV prefix cache keeps hits.
@@ -643,6 +672,7 @@ impl Agent {
             mut final_text,
             did_work,
             iterations,
+            edited,
         } = self.run_loop().await;
 
         if self.drafting {
@@ -661,6 +691,12 @@ impl Agent {
             }
         }
 
+        // The project check, then the critic's review: both inside the turn,
+        // so their fix passes stream like the rest of it.
+        if !edited.is_empty() && result.is_ok() && !self.cancel.is_cancelled() {
+            self.run_checks(edited, &mut final_text).await;
+        }
+
         // Iterate verification INSIDE the turn (before TurnFinished), so the
         // corrective passes stream normally and the queue confirm that follows
         // sees a fully-certified result.
@@ -670,7 +706,10 @@ impl Agent {
         }
 
         self.events.send(AgentEvent::TurnFinished { turn_id });
-        let completed = matches!(result, Ok(()) | Err(AgentError::IterationLimit(_)));
+        let completed = matches!(
+            result,
+            Ok(()) | Err(AgentError::IterationLimit(_) | AgentError::Repeating { .. })
+        );
         if completed {
             if let Some(brainbox) = &mut self.brainbox {
                 brainbox.note_turn(&self.messages);
@@ -694,6 +733,20 @@ impl Agent {
                     iterations,
                 })
             }
+            Err(AgentError::Repeating { tool, times }) => {
+                self.events.send(AgentEvent::Error {
+                    message: format!(
+                        "stopped: the model made the same `{tool}` call {times} times and got \
+                         the same result each time. Tell it what to do differently, or try \
+                         another model."
+                    ),
+                    fatal: false,
+                });
+                Ok(TurnResult {
+                    final_text,
+                    iterations,
+                })
+            }
             Err(e) => Err(e),
         }
     }
@@ -707,6 +760,8 @@ impl Agent {
         let mut final_text = String::new();
         let mut iterations = 0u32;
         let mut repair_rounds = 0u32;
+        let mut edited = BTreeSet::new();
+        let mut repeats = Repeats::default();
 
         let result = loop {
             if iterations >= self.settings.max_iterations {
@@ -785,6 +840,11 @@ impl Agent {
                 continue; // let the model retry with the feedback
             }
             repair_rounds = 0;
+            // What each call was, by position, to spot one made over and over.
+            let asked: Vec<(String, String)> = executable
+                .iter()
+                .map(|c| (c.name.clone(), c.arguments.to_string()))
+                .collect();
 
             // Parallel where safe: ReadOnly and Spawn calls run concurrently
             // (subagents guard their own write conflicts); Edit and Execute
@@ -800,6 +860,16 @@ impl Agent {
             // work — the gate for auto-verification.
             if !sequential.is_empty() {
                 did_work = true;
+            }
+            for (_, call) in &sequential {
+                if self
+                    .tools
+                    .get(&call.name)
+                    .is_some_and(|t| matches!(t.kind(), ToolKind::Edit))
+                    && let Some(path) = call.arguments.get("path").and_then(|p| p.as_str())
+                {
+                    edited.insert(self.settings.cwd.join(path));
+                }
             }
 
             // Calls already started mid-stream (early dispatch) reuse their
@@ -826,11 +896,30 @@ impl Agent {
                 results.push((*i, self.execute_call(call).await));
             }
             results.sort_by_key(|(i, _)| *i);
+            let mut stuck = None;
+            for (i, msg) in &mut results {
+                let (tool, arguments) = &asked[*i];
+                match repeats.note(tool, arguments, &msg.content) {
+                    Repeat::Fresh => {}
+                    Repeat::Nudge(times) => msg.content.push_str(&repeats::nudge(times)),
+                    Repeat::Stop(times) => {
+                        // Kept in the history, for the turn after this one.
+                        msg.content.push_str(&repeats::nudge(times));
+                        stuck = Some(AgentError::Repeating {
+                            tool: tool.clone(),
+                            times,
+                        });
+                    }
+                }
+            }
             for (_, msg) in results {
                 self.push_message(msg);
             }
             if self.cancel.is_cancelled() {
                 break Err(AgentError::Cancelled);
+            }
+            if let Some(stuck) = stuck {
+                break Err(stuck);
             }
         };
 
@@ -839,6 +928,7 @@ impl Agent {
             final_text,
             did_work,
             iterations,
+            edited,
         }
     }
 
@@ -1130,6 +1220,147 @@ impl Agent {
                 if matches!(outcome.result, Err(AgentError::Cancelled)) {
                     break;
                 }
+            }
+        }
+    }
+
+    /// Run the project's check over this turn's edits; while it fails, hand
+    /// the errors back for a fix pass, up to `[checks] fix_rounds`. Every
+    /// check shows as a `check` step; one that could not run says so.
+    async fn run_checks(&mut self, mut edited: BTreeSet<PathBuf>, final_text: &mut String) {
+        let Some(settings) = self.checks.clone() else {
+            return;
+        };
+        // The work review runs its own check command.
+        if self
+            .scrutiny
+            .as_ref()
+            .is_some_and(|s| s.runs_check_command())
+        {
+            return;
+        }
+        let rounds = settings.config.fix_rounds;
+        let mut round = 0u32;
+        loop {
+            let planned = checks::plan(
+                &edited,
+                &self.settings.cwd,
+                settings.config.command.as_deref(),
+            );
+            let mut failures: Vec<(Check, String)> = Vec::new();
+            let mut passed = false;
+            for (n, check) in planned.into_iter().enumerate() {
+                if !self.may_run_check(&settings, &check) {
+                    continue;
+                }
+                let call_id = format!("check-{round}-{n}");
+                self.events.send(AgentEvent::ToolCallStarted {
+                    call_id: call_id.clone(),
+                    name: "check".into(),
+                    summary: format!("check: {}", check.label),
+                });
+                let outcome = checks::run(&check, settings.timeout(), &self.cancel).await;
+                let (preview, is_error) = match &outcome {
+                    Outcome::Passed => ("passed".to_string(), false),
+                    Outcome::Failed(errors) => (errors.clone(), true),
+                    Outcome::NotRun(why) => (format!("not run: {why}"), true),
+                };
+                self.events.send(AgentEvent::ToolFinished {
+                    call_id,
+                    output_preview: preview.chars().take(200).collect(),
+                    is_error,
+                });
+                match outcome {
+                    Outcome::Passed => passed = true,
+                    Outcome::Failed(errors) => failures.push((check, errors)),
+                    Outcome::NotRun(_) => {}
+                }
+                if self.cancel.is_cancelled() {
+                    return;
+                }
+            }
+            if failures.is_empty() {
+                if passed {
+                    self.known_failure = None;
+                }
+                return;
+            }
+            let fingerprint = checks::fingerprint(&failures);
+            let labels = checks::labels(&failures);
+            if round == 0 && self.known_failure.as_deref() == Some(fingerprint.as_str()) {
+                self.events.send(AgentEvent::Notice {
+                    message: format!(
+                        "{labels} still fails with the same errors as before; they weren't sent \
+                         back to the model again."
+                    ),
+                });
+                return;
+            }
+            if round >= rounds {
+                self.known_failure = Some(fingerprint);
+                let tries = match rounds {
+                    0 => String::new(),
+                    1 => " after 1 fix attempt".into(),
+                    n => format!(" after {n} fix attempts"),
+                };
+                self.events.send(AgentEvent::Notice {
+                    message: format!("✗ {labels} still fails{tries}."),
+                });
+                return;
+            }
+            round += 1;
+            self.push_message(Message::user(checks::fix_prompt(&failures)));
+            let outcome = self.run_loop().await;
+            if !outcome.final_text.is_empty() {
+                *final_text = outcome.final_text;
+            }
+            if outcome.result.is_err() || self.cancel.is_cancelled() {
+                return;
+            }
+            if outcome.edited.is_empty() {
+                // It changed nothing: it took the errors for older ones.
+                self.known_failure = Some(fingerprint);
+                self.events.send(AgentEvent::Notice {
+                    message: format!("✗ {labels} still fails; the model made no changes for it."),
+                });
+                return;
+            }
+            edited.extend(outcome.edited);
+        }
+    }
+
+    /// Whether `check` may run: your deny rules always stop it. A check that
+    /// runs the project's own code (build scripts) runs without asking only
+    /// when the mode or an allow rule would run that command anyway, or the
+    /// project is trusted.
+    fn may_run_check(&mut self, settings: &Checks, check: &Check) -> bool {
+        let mode = self.permissions.effective_mode(self.mode());
+        let bash = crate::tools::BashTool;
+        let decision =
+            self.permissions
+                .evaluate(mode, &bash, &json!({ "command": check.command_line }));
+        match decision {
+            Decision::Allow => true,
+            Decision::Deny { reason } => {
+                self.events.send(AgentEvent::Notice {
+                    message: format!("{} not run: {reason}", check.label),
+                });
+                false
+            }
+            Decision::Ask if !check.runs_project_code || settings.trusted => true,
+            Decision::Ask => {
+                if !self.check_trust_noticed {
+                    self.check_trust_noticed = true;
+                    self.events.send(AgentEvent::Notice {
+                        message: format!(
+                            "{} not run after the edits: it runs this project's build \
+                             scripts, and the project isn't trusted. /trust (or an allow rule, \
+                             or auto mode) lets it run.",
+                            check.label
+                        ),
+                    });
+                }
+                false
             }
         }
     }
@@ -1647,6 +1878,24 @@ impl Agent {
                 decision = Decision::Ask;
             }
         }
+        // Linter and formatter config asks first, with the reason; after a
+        // "no", the same file is refused for the rest of the turn.
+        let mut config_note = None;
+        let mut config_file = None;
+        if decision == Decision::Ask || decision == Decision::Allow {
+            match self
+                .permissions
+                .config_gate(mode, tool.as_ref(), &call.arguments)
+            {
+                Some(ConfigGate::Ask { file, note }) => {
+                    decision = Decision::Ask;
+                    config_note = Some(note);
+                    config_file = Some(file);
+                }
+                Some(ConfigGate::Refuse { reason, .. }) => decision = Decision::Deny { reason },
+                None => {}
+            }
+        }
         match decision {
             Decision::Deny { reason } => {
                 self.events.send(AgentEvent::ToolFinished {
@@ -1658,10 +1907,11 @@ impl Agent {
             }
             Decision::Ask => {
                 let detail = tool.preview(&call.arguments, &ctx).await;
-                let detail = match (outside_note, detail) {
-                    (Some(note), Some(d)) => Some(format!("{note}\n\n{d}")),
-                    (note, d) => note.or(d),
-                };
+                let notes: Vec<String> = [outside_note, config_note, detail]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let detail = (!notes.is_empty()).then(|| notes.join("\n\n"));
                 let decision = self
                     .ask_permission(&call.id, tool.name(), &summary, detail)
                     .await;
@@ -1672,6 +1922,9 @@ impl Agent {
                             .remember_allow(tool.name(), &call.arguments);
                     }
                     PermissionDecision::Deny => {
+                        if let Some(file) = &config_file {
+                            self.permissions.decline_config(file);
+                        }
                         self.events.send(AgentEvent::ToolFinished {
                             call_id: call.id.clone(),
                             output_preview: "denied by user".into(),
@@ -1679,7 +1932,7 @@ impl Agent {
                         });
                         return Message::tool_result(
                             &call.id,
-                            "The user declined this action. Ask them how to proceed or try a different approach.",
+                            "The user declined this action, so it was NOT done. Do not make the same change another way, such as with bash. Tell the user it was not done, then ask how to proceed or go on with the rest of the task.",
                         );
                     }
                 }
@@ -3774,5 +4027,338 @@ mod tests {
             vec![("t0", "slept 500"), ("t1", "slept 100")],
             "original order"
         );
+    }
+
+    // ---- going round in circles, and the end-of-turn check ----
+
+    /// An agent in `cwd` with `tools`, a scripted model and its own event
+    /// receiver.
+    fn scripted_agent(
+        provider: Arc<dyn Provider>,
+        tools: ToolRegistry,
+        cwd: &std::path::Path,
+        mode: Mode,
+        permissions: crate::config::PermissionsConfig,
+    ) -> (Agent, tokio::sync::broadcast::Receiver<AgentEvent>) {
+        let settings = AgentSettings {
+            model: "mock".into(),
+            params: GenParams::default(),
+            system_prompt: "sys".into(),
+            cwd: cwd.to_path_buf(),
+            mode,
+            max_iterations: 20,
+            depth: 0,
+            keep_tool_turns: 0,
+        };
+        let (events, rx) = tokio::sync::broadcast::channel(512);
+        let agent = Agent::new(
+            provider,
+            tools,
+            Arc::new(PermissionEngine::from_config(&permissions)),
+            settings,
+            None,
+            events,
+            Arc::new(super::super::events::ReplyRouter::default()),
+        );
+        (agent, rx)
+    }
+
+    fn drain(rx: &mut tokio::sync::broadcast::Receiver<AgentEvent>) -> Vec<AgentEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn notices(events: &[AgentEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Notice { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `check` steps shown: (summary, result preview).
+    fn check_steps(events: &[AgentEvent]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for e in events {
+            match e {
+                AgentEvent::ToolCallStarted { name, summary, .. } if name == "check" => {
+                    out.push((summary.clone(), String::new()));
+                }
+                AgentEvent::ToolFinished {
+                    call_id,
+                    output_preview,
+                    ..
+                } if call_id.starts_with("check-") => {
+                    out.last_mut().unwrap().1 = output_preview.clone();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn the_same_call_with_the_same_result_is_noted_then_stops_the_turn() {
+        // A model that asks for the very same thing forever.
+        let n = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&n);
+        let provider = Arc::new(FnProvider(move |_req: &ChatRequest| {
+            let i = count.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![
+                ChatDelta::ToolCall(ToolCall {
+                    id: format!("c{i}"),
+                    name: "slow".into(),
+                    arguments: serde_json::json!({ "tag": "same" }),
+                }),
+                ChatDelta::Done(StopReason::ToolUse),
+            ])
+        }));
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(SlowTool {
+            kind: ToolKind::ReadOnly,
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, mut rx) =
+            scripted_agent(provider, tools, dir.path(), Mode::Auto, Default::default());
+        let result = agent.submit("go").await.expect("the turn ends cleanly");
+        assert_eq!(
+            result.iterations, 6,
+            "stopped at the sixth repeat, not the limit of 20"
+        );
+        let results: Vec<&str> = agent
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(results.len(), 6);
+        assert_eq!(results[1], "same", "two calls are not a loop");
+        assert!(results[2].contains("same call 3 times"), "{}", results[2]);
+        assert!(results[5].contains("same call 6 times"));
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|e| matches!(e,
+            AgentEvent::Error { message, fatal: false }
+                if message.contains("same `slow` call 6 times"))));
+    }
+
+    /// A model that writes `out.txt` (first `broken`, then after the fix
+    /// prompt `fixed`) and says so. Records each request's last user message.
+    fn writer(
+        fix_content: &'static str,
+        seen: Arc<Mutex<Vec<String>>>,
+    ) -> impl Fn(&ChatRequest) -> Result<Vec<ChatDelta>, ProviderError> {
+        move |req| {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
+            let after_tool = req.messages.last().is_some_and(|m| m.role == Role::Tool);
+            seen.lock().unwrap().push(last_user.clone());
+            if after_tool {
+                return Ok(text(
+                    if last_user.starts_with("Rocinante ran the project check") {
+                        "fixed it"
+                    } else {
+                        "done"
+                    },
+                ));
+            }
+            let content = if last_user.starts_with("Rocinante ran the project check") {
+                fix_content
+            } else {
+                "broken"
+            };
+            Ok(vec![
+                ChatDelta::ToolCall(ToolCall {
+                    id: format!("w{}", req.messages.len()),
+                    name: "write".into(),
+                    arguments: serde_json::json!({ "path": "out.txt", "content": content }),
+                }),
+                ChatDelta::Done(StopReason::ToolUse),
+            ])
+        }
+    }
+
+    fn write_tools() -> ToolRegistry {
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(crate::tools::WriteTool));
+        tools
+    }
+
+    /// Passes only once out.txt says `fixed`.
+    fn grep_check(fix_rounds: u32, trusted: bool) -> Option<Checks> {
+        Some(Checks {
+            config: crate::config::ChecksConfig {
+                command: Some(
+                    "grep -q fixed out.txt || { echo 'out.txt:1: error: not fixed' >&2; exit 1; }"
+                        .into(),
+                ),
+                fix_rounds,
+                ..Default::default()
+            },
+            trusted,
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failing_check_goes_back_to_the_model_until_it_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(FnProvider(writer("fixed", Arc::clone(&seen))));
+        let (agent, mut rx) = scripted_agent(
+            provider,
+            write_tools(),
+            dir.path(),
+            Mode::Auto,
+            Default::default(),
+        );
+        let mut agent = agent.with_checks(grep_check(2, false));
+        let result = agent.submit("write it").await.unwrap();
+        assert_eq!(result.final_text, "fixed it");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+            "fixed"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            4,
+            "two model calls, a fix prompt, two more: {seen:?}"
+        );
+        let fix = &seen[2];
+        assert!(
+            fix.contains("Errors:\nout.txt:1: error: not fixed"),
+            "{fix}"
+        );
+        assert!(fix.contains("3. Then stop. Rocinante runs the check again."));
+        let events = drain(&mut rx);
+        let steps = check_steps(&events);
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert!(steps[0].1.contains("not fixed"));
+        assert_eq!(steps[1].1, "passed");
+        assert!(notices(&events).is_empty(), "{:?}", notices(&events));
+        assert!(agent.known_failure.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_that_keeps_failing_is_reported_once_and_not_resent() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // The "fix" writes `broken` again.
+        let provider = Arc::new(FnProvider(writer("broken", Arc::clone(&seen))));
+        let (agent, mut rx) = scripted_agent(
+            provider,
+            write_tools(),
+            dir.path(),
+            Mode::Auto,
+            Default::default(),
+        );
+        let mut agent = agent.with_checks(grep_check(1, false));
+        agent.submit("write it").await.unwrap();
+        let events = drain(&mut rx);
+        assert_eq!(check_steps(&events).len(), 2);
+        let command = grep_check(1, false).unwrap().config.command.unwrap();
+        assert_eq!(
+            notices(&events),
+            [format!("✗ {command} still fails after 1 fix attempt.")]
+        );
+        // Next turn, the same failure: shown, but not sent back again.
+        let asked = seen.lock().unwrap().len();
+        agent.submit("again").await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            asked + 2,
+            "no fix pass this time"
+        );
+        let events = drain(&mut rx);
+        assert_eq!(check_steps(&events).len(), 1);
+        assert!(notices(&events)[0].contains("still fails with the same errors as before"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deny_rules_and_trust_decide_whether_the_check_runs() {
+        let allow_write = crate::config::PermissionsConfig {
+            allow: vec!["Write".into()],
+            ..Default::default()
+        };
+        // Normal mode, untrusted project: it would run the project's build
+        // scripts unasked, so it doesn't run. Said once per session.
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(FnProvider(writer("fixed", Arc::clone(&seen))));
+        let (agent, mut rx) = scripted_agent(
+            provider,
+            write_tools(),
+            dir.path(),
+            Mode::Normal,
+            allow_write.clone(),
+        );
+        let mut agent = agent.with_checks(grep_check(2, false));
+        agent.submit("write it").await.unwrap();
+        agent.submit("again").await.unwrap();
+        let events = drain(&mut rx);
+        assert!(check_steps(&events).is_empty());
+        let said = notices(&events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("the project isn't trusted"));
+        assert_eq!(seen.lock().unwrap().len(), 4, "no fix prompts");
+
+        // Trusted: it runs in normal mode too.
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FnProvider(writer(
+            "fixed",
+            Arc::new(Mutex::new(Vec::new())),
+        )));
+        let (agent, mut rx) = scripted_agent(
+            provider,
+            write_tools(),
+            dir.path(),
+            Mode::Normal,
+            allow_write,
+        );
+        let mut agent = agent.with_checks(grep_check(2, true));
+        agent.submit("write it").await.unwrap();
+        assert_eq!(check_steps(&drain(&mut rx)).last().unwrap().1, "passed");
+
+        // A deny rule stops it even in turbo.
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FnProvider(writer(
+            "fixed",
+            Arc::new(Mutex::new(Vec::new())),
+        )));
+        let deny_grep = crate::config::PermissionsConfig {
+            deny: vec!["Bash(grep:*)".into()],
+            ..Default::default()
+        };
+        let (agent, mut rx) =
+            scripted_agent(provider, write_tools(), dir.path(), Mode::Turbo, deny_grep);
+        let mut agent = agent.with_checks(grep_check(2, true));
+        agent.submit("write it").await.unwrap();
+        let events = drain(&mut rx);
+        assert!(check_steps(&events).is_empty());
+        assert!(notices(&events)[0].contains("not run: blocked by deny rule"));
+    }
+
+    #[tokio::test]
+    async fn no_edits_no_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FnProvider(|_req: &ChatRequest| Ok(text("just talking"))));
+        let (agent, mut rx) = scripted_agent(
+            provider,
+            ToolRegistry::default(),
+            dir.path(),
+            Mode::Auto,
+            Default::default(),
+        );
+        let mut agent = agent.with_checks(grep_check(2, true));
+        agent.submit("hi").await.unwrap();
+        assert!(check_steps(&drain(&mut rx)).is_empty());
     }
 }

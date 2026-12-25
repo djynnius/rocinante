@@ -6,6 +6,55 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.14.0] — 2026-12-25
+
+Rocinante checks a small model's work itself: it runs the project's check
+after edits, stops a model going round in circles, keeps failed attempts
+through compaction, reads the project's AGENTS.md and CLAUDE.md, and
+guards against skipping git hooks or loosening lint config.
+
+### Added
+
+- **Checks after edits.** When a turn edits files, Rocinante runs the
+  project's check itself and sends any errors back to the model to fix,
+  up to twice (`[checks] fix_rounds`). It picks `cargo check`, `go vet`,
+  the project's own `tsc`, or a Python syntax check from the files edited,
+  or runs `[checks] command`. It shows as a `check` step. A check that
+  couldn't finish says "not run", never "passed". The same errors aren't
+  resent on later turns. Deny rules always stop it; in normal mode a build
+  check runs only in a trusted project or under an allow rule, and an
+  untrusted project's config can't set `checks.command`. Crew members and
+  subagents check their own edits.
+- **Repeated calls.** A tool call repeated with the same arguments and
+  the same result comes back with a note from the third time among the
+  model's last ten calls, telling it to try something else or say what's
+  in the way. At the sixth the turn stops and says why.
+- **AGENTS.md and CLAUDE.md.** The instructions a project keeps for coding
+  agents are read from the project root into the system prompt, after
+  PILOT.md, once the project is trusted (`/trust`); until then a startup
+  notice says they were skipped. A CLAUDE.md that only imports AGENTS.md
+  is read once; together they're capped at 8 KB. `[defaults]
+  instruction_files` sets the list, and `/context` shows their cost.
+- **Guards** (`[permissions.guards]`, both on by default). Skipping git
+  hooks (`--no-verify`, `git commit -n`, `core.hooksPath`, `HUSKY=0`,
+  removing a hook script) is blocked in every mode, turbo included.
+  Changing linter or formatter config (`.eslintrc*`, `tsconfig.json`,
+  `rustfmt.toml`, …) asks first, in auto mode too, through the edit tools
+  or any bash command that mentions the file, and after a "no" the same
+  file is refused without asking for the rest of the turn. An untrusted
+  project's config can't switch the guards off.
+
+### Changed
+
+- When you decline an action, the model is told it was not done, to say
+  so, and not to make the same change another way (it used to be told to
+  "try a different approach", which small models took as leave to work
+  around the no).
+- Compaction summaries keep what was tried and failed, with the reason,
+  instead of dropping dead ends, so a small model doesn't retry a failed
+  fix after a long session. State nothing has confirmed is marked
+  UNCONFIRMED. BRAINBOX's gotchas keep failed approaches too.
+
 ## [1.13.0] — 2026-12-24
 
 Turbo mode, a crew that follows auto mode, plan-mode questions with

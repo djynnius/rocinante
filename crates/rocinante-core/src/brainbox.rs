@@ -285,7 +285,7 @@ fn update_prompt(old: &str, transcript: &str) -> String {
         old.to_string()
     };
     format!(
-        r#"Update this project memory file using the recent session transcript. Carry forward everything from the current file that is still true and relevant; fold in what changed. Be specific: exact file paths, commands, error messages. Stay under 80 lines total.
+        r#"Update this project memory file using the recent session transcript. Carry forward everything from the current file that is still true and relevant; fold in what changed. Be specific: exact file paths, commands, error messages. Under ## Gotchas, keep the approaches that failed and why, so they are not tried again. Stay under 80 lines total.
 
 Required structure (all five sections, exactly these headings):
 # BRAINBOX
@@ -337,6 +337,16 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_keeps_what_failed() {
+        let p = update_prompt("", "transcript");
+        assert!(p.contains("Under ## Gotchas, keep the approaches that failed and why"));
+        assert!(
+            p.contains("## Gotchas\n## Next steps"),
+            "the five headings are unchanged"
+        );
+    }
     use async_trait::async_trait;
     use rocinante_providers::{
         Capabilities, ChatRequest, ChatStream, ProviderError, StopReason, ToolSchema,

@@ -262,6 +262,7 @@ pub(crate) fn build_subagent(
         depth,
         keep_tool_turns: 3,
     };
+    // Crew members and subagents check their own edits.
     let mut agent = Agent::new(
         resolved.provider,
         tools,
@@ -270,7 +271,8 @@ pub(crate) fn build_subagent(
         None,
         events,
         router,
-    );
+    )
+    .with_checks(super::checks::Checks::from_config(config));
     if let Some(s) = scheduler {
         agent = agent.with_scheduler(Arc::clone(s));
     }

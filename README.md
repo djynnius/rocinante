@@ -117,6 +117,17 @@ Full documentation: **[djynnius.github.io/rocinante](https://djynnius.github.io/
 - **Self-improving**: `/remember` (and a conservative background capture)
   build a global `~/.rocinante/LESSONS.md` of your preferences and do/don't
   rules, followed across every project
+- **Checks its own edits**: after a turn that edits files, Rocinante runs
+  the project's check itself (`cargo check`, `go vet`, the project's `tsc`,
+  a Python syntax check, or your own command) and hands the errors back to
+  the model to fix, so a small model can't skip the build or claim it
+  passed. A model going round in circles (the same call, the same result)
+  gets told so, then stopped
+- **Guards against shortcuts**: skipping git hooks (`--no-verify` and the
+  like) is blocked, and loosening linter or formatter config asks first,
+  even in auto mode
+- **Reads AGENTS.md and CLAUDE.md** in projects you trust, so a repo's own
+  agent instructions apply
 - **Scrutiny**: before a substantial answer reaches you, a critic (the main
   model, or a stronger one you pin with `/scrutiny model`) checks it against
   your ask and the evidence in tool results and sends concrete defects back

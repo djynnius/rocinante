@@ -1407,9 +1407,13 @@ fn draw_context_dashboard(app: &App, frame: &mut Frame) {
 fn context_lines(app: &App, inner: usize) -> Vec<Line<'static>> {
     let b = &app.session.breakdown;
     let num_ctx = app.session.num_ctx as u64;
-    let system_msg =
-        (b.system_base + b.skills_preamble + b.delegation + b.pilot + b.lessons + b.brainbox)
-            as u64;
+    let system_msg = (b.system_base
+        + b.skills_preamble
+        + b.delegation
+        + b.pilot
+        + b.instructions
+        + b.lessons
+        + b.brainbox) as u64;
     let static_total = system_msg + b.tools as u64;
     let measured = app.last_prompt_tokens > 0;
     let grand = if measured {
@@ -1476,6 +1480,12 @@ fn context_lines(app: &App, inner: usize) -> Vec<Line<'static>> {
         num_ctx,
     ));
     lines.push(row("· PILOT.md", 2, b.pilot as u64, num_ctx));
+    let instructions = if b.instruction_names.is_empty() {
+        "· AGENTS.md".to_string()
+    } else {
+        format!("· {}", b.instruction_names)
+    };
+    lines.push(row(&instructions, 2, b.instructions as u64, num_ctx));
     lines.push(row("· lessons (global)", 2, b.lessons as u64, num_ctx));
     lines.push(row(
         "· memory (BRAINBOX head)",

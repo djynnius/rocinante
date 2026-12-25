@@ -101,8 +101,8 @@ question is open answers it.
 `turbo` grants all access: no permission prompts at all, for the main agent
 and for every crew member and subagent it starts, even after the session has
 read outside content. It skips the pre-action review too, and toolbox
-installs go ahead without asking. Only your `[permissions] deny` rules still
-block. While turbo is on, a red warning stays under the input box (with
+installs go ahead without asking. Only your `[permissions] deny` rules, and
+the built-in git-hooks guard (see Guards), still block. While turbo is on, a red warning stays under the input box (with
 `--no-tui`, the prompt reads `TURBO >`). You only get there on purpose:
 `/turbo` (again, or `/turbo off`, turns it off), `/mode turbo`,
 `--mode turbo`, or `mode = "turbo"` in `~/.rocinante/config.toml`. Shift+Tab
@@ -655,6 +655,7 @@ effort = "high"           # reasoning tier: low | medium | high
 mouse = true              # wheel scrolls what's under the pointer (Shift+drag selects)
 local_model_dir = "~/Models"  # GGUF folder for /localmodel (asked for the first time)
 ram_profile = "high"      # low | medium | high | xhigh | ultra; picked from this machine on first launch (/ram)
+instruction_files = ["AGENTS.md", "CLAUDE.md"]  # read from the project root when trusted; [] reads none
 
 [providers.ollama]
 type = "ollama"
@@ -716,6 +717,10 @@ system_prompt = "You are a code scout. Explore and report; never modify."
 allow = ["Bash(cargo check:*)", "Bash(cargo test:*)", "Bash(git status)"]
 deny  = ["Bash(rm -rf:*)", "Read(**/*.pem)", "Read(./.env)"]
 
+[permissions.guards]      # see Guards; both on by default
+git_hooks = true          # block skipping git hooks (--no-verify, core.hooksPath, HUSKY=0)
+lint_config = true        # changing linter/formatter config asks first, in auto too
+
 [brainbox]
 enabled = true
 update_every_turns = 5
@@ -724,6 +729,12 @@ model = "scout"           # optional cheaper model for memory updates
 [context]
 model = "scout"           # optional cheaper model for compaction summaries
 keep_tool_turns = 3       # stub tool results older than this many turns (0 = off)
+
+[checks]                  # see Checks after edits
+enabled = true            # default
+command = "make check"    # optional; unset = detected from the files edited
+fix_rounds = 2            # times failing errors go back to the model
+timeout_secs = 300        # a check that runs out of time counts as not run
 
 [skills]
 # ~/.claude/skills, ~/.claude/plugins, and <project>/.claude/skills are
@@ -1158,9 +1169,18 @@ remain loadable.
   package.json, pyproject.toml, go.mod, Makefile, …) and shows a "may be
   stale — run /init to refresh" notice when the project has moved since it
   was written. Advisory only; nothing is rewritten automatically.
+- `AGENTS.md` and `CLAUDE.md` in the project root — instructions a project
+  keeps for coding agents in general (build commands, conventions), read
+  after PILOT.md. A cloned repo's could try to steer the model, so they're
+  read only once you `/trust` the project; until then a startup notice says
+  they were skipped. A CLAUDE.md that only points at AGENTS.md (`@AGENTS.md`)
+  or repeats it is read once. Together they're capped at 8 KB, with a note
+  to read the file for the rest. `[defaults] instruction_files` changes the
+  list; `/context` shows what they cost.
 - `.rocinante/BRAINBOX.md` — agent-maintained memory (goals, state,
   decisions, gotchas, next steps), refreshed in the background every few
-  turns; quitting never waits on it.
+  turns; quitting never waits on it. Gotchas include the approaches that
+  failed and why, so the next session doesn't try them again.
   Only the **Goals + Next steps** head is injected into the system prompt;
   the model reads the full file on demand (via the `read` tool) when it
   needs earlier decisions, state, or gotchas — so memory doesn't sit in
@@ -1180,8 +1200,11 @@ Three mechanisms keep the context window lean without losing the thread:
    summary splices in at the next turn boundary. The blocking compaction
    at 80% still exists as a fallback, but rarely fires.
 3. **Structured summaries** — compaction fills a rigid template (files
-   touched, decisions, constraints & gotchas, state, open items) that keeps
-   exact paths/commands/errors and explicitly drops tool-output bodies.
+   touched, decisions, what was tried and failed, constraints & gotchas,
+   state, open items) that keeps exact paths/commands/errors and explicitly
+   drops tool-output bodies. Failed approaches stay, with the reason, so a
+   small model doesn't retry a fix that already failed; state nothing has
+   confirmed yet is marked UNCONFIRMED.
 
 Summaries run on the main model unless you point `[context] model` at a
 cheaper one — recommended on a single-GPU Ollama box, where a background
@@ -1266,6 +1289,95 @@ off with a warning at startup.
 account needs access to the model in that region (Bedrock console → Model
 access); cross-region inference profiles start with `us.`, `eu.` or `apac.`.
 
+## Checks after edits
+
+When a turn edits files, Rocinante runs the project's check itself before
+the turn ends and sends any errors back to the model to fix. Small models
+forget to build, or say the build passed when it never ran; this doesn't
+depend on them. It shows as a step of its own: `⏺ check: cargo check`, then
+`✓ passed` or the first errors.
+
+| Files edited | Check | Run in |
+|---|---|---|
+| `.rs` | `cargo check --all-targets` | the nearest `Cargo.toml` |
+| `.go` | `go vet ./...` | the nearest `go.mod` |
+| `.ts`, `.tsx`, `.mts`, `.cts` | the project's own `tsc --noEmit` (never one `npx` would download) | the nearest `tsconfig.json` |
+| `.py`, `.pyi` | a syntax check of those files: it reads them, runs nothing, writes nothing | the project |
+
+A check runs only when its tool is installed and the project has the file it
+needs; other edits (Markdown, C, …) aren't checked. Set `[checks] command` to
+run your own command for any edit instead, best in the project's
+`.rocinante/config.toml`.
+
+While a check fails, the errors go to the model with three plain steps: fix
+what your changes broke, leave older errors alone and say so, then stop. The
+check runs again, up to `fix_rounds` times (default 2). If it still fails
+you see `✗ cargo check still fails after 2 fix attempts`, and later turns
+don't resend the same errors (line numbers don't count, so errors that only
+moved are the same errors). A fix pass that edits nothing ends it as well:
+the model took the errors for older ones.
+
+A check that couldn't finish (it ran out of time, its program couldn't start,
+or the command wasn't found) shows as **not run**, never as passed, and
+nothing is sent to the model.
+
+**When it runs.** Your deny rules always stop it, in every mode, turbo
+included. A build runs the project's own code (`build.rs`, the project's
+`tsc`), so in normal mode it runs only in a trusted project (`/trust`) or when
+an allow rule covers it, such as `Bash(cargo check:*)`. Auto and turbo run
+it, as they would run that command for the model anyway. When it's skipped
+for this, one notice per session says so. The Python syntax check runs
+anywhere, since it executes no project code. `checks.command` is a trusted
+key: a project's config can set it only once you `/trust` the project.
+
+Crew members and subagents check their own edits. Changes made through
+`bash` (like `sed -i`) aren't seen, only the `edit` and `write` tools. When
+scrutiny's work review has a `check_command`, that runs instead and this
+check steps aside. `[checks] enabled = false` turns it off.
+
+## Repeated calls
+
+Small models sometimes go round in circles: the same tool call with the same
+arguments, the same result each time. From the third such call among the
+model's last ten, the result comes back with a note: repeating it won't
+change anything, so try something different, or stop and say what's in the
+way. At the sixth the turn stops with ``stopped: the model made the same
+`read` call 6 times…``, and you can tell it what to do differently. A call
+only counts when its result is the same too, so re-running the tests after a
+fix (new output) never does.
+
+## Guards
+
+Two built-in guards stop the moves a small model makes to get past a
+failing check instead of fixing it. Both are on by default; switch either off
+under `[permissions.guards]` in your own config (a project's config can't).
+
+**Git hooks** (`git_hooks`) — blocked in every mode, turbo included, like a
+deny rule: `--no-verify` on commit, push, merge, rebase and the like,
+`git commit -n`, pointing `core.hooksPath` elsewhere, `HUSKY=0` or `SKIP=…`
+before a git command, and removing or un-executing a hook script under
+`.git/hooks/` or `.husky/`. Adding a hook is fine. It reads every command in
+the line, so `cd app && git commit -n` counts, and a commit message that
+merely mentions `--no-verify` doesn't. The model is told Rocinante blocked
+it, that the command didn't run, and to run it without that part and fix
+what the hooks report.
+
+**Linter and formatter config** (`lint_config`) — changing `.eslintrc*`,
+`eslint.config.*`, `.prettierrc*`, `biome.json`, `tsconfig*.json`,
+`rustfmt.toml`, `clippy.toml`, `ruff.toml`, `.flake8`, `mypy.ini`,
+`.golangci.*` and similar files asks first, in auto mode too, with the
+reason shown (turbo asks nothing). It covers the `edit` and `write` tools and
+any `bash` command that mentions such a file, unless the program only reads
+it (`cat`, `grep`, `git diff`, the linter itself): a shell can write a file
+in too many ways (`sed -i`, `>`, `python -c "open(…, 'w')"`) to list them.
+Settings kept inside `package.json`, `pyproject.toml` or `Cargo.toml` aren't
+covered. An allow rule for the file lets it through.
+
+When you say no, that file is refused without asking again for the rest of
+the turn, whichever way the model tries next; your next message starts
+fresh. After any "no", the model is told the action was not done and not to
+make the same change another way.
+
 ## Scrutiny
 
 With critical thinking on, before an answer reaches you a **critic** reads
@@ -1306,7 +1418,8 @@ gaps, it feeds them back as a corrective pass and re-checks, **up to
 `max_iterations` times** (default 3), then certifies with `✓ verified`. A
 clean first pass stops immediately. **`/verify`** runs the same loop on the
 last task on demand; **Esc** stops it. Set `check_command` to also run your
-tests/build and fold pass/fail into each verdict.
+tests/build and fold pass/fail into each verdict (the end-of-turn check then
+steps aside, see Checks after edits).
 
 The critic is the **main model reviewing itself** unless you pin a stronger
 one with `model` (or `/scrutiny model kimi-k3.1-pro:cloud`). An unpinned
@@ -1412,7 +1525,7 @@ its security-relevant keys, keeping only the harmless ones:
 | `[scrutiny]`/`[verification]` (`check_command` runs a shell command) | `[learning]`, `[crew]` |
 | `[toolbox]` (its `dir` goes on PATH; `tools` name downloads) | `permissions.deny` (only restricts) |
 | `[browser]` (its `path` names a program to run) | |
-| `permissions.allow`, `skills.extra_dirs` | rest of `[defaults]`, `[skills]` |
+| `permissions.allow`, `permissions.guards`, `skills.extra_dirs`, `checks.command` | rest of `[defaults]`, `[skills]`, `[checks]` |
 | `defaults.mode` (could force `auto`), `defaults.model` (could pick a paid model to start on) | |
 | `defaults.local_model_dir`, and any `[models]` entry that loads a local GGUF (llama.cpp parses the file in-process) | |
 | `defaults.ram_profile` (could raise the memory limit you chose) | |
@@ -1421,6 +1534,8 @@ When anything is dropped you get a startup notice listing it. If you trust the
 repo, run **`/trust`** (remembered per-project in `~/.rocinante/trust.toml`) and
 restart — the full config then applies. Your **user-wide**
 `~/.rocinante/config.toml` is always trusted; only project configs are gated.
+Trust also decides whether the project's `AGENTS.md` and `CLAUDE.md` are
+read, and whether the check after edits runs in normal mode.
 
 ## Outside content (prompt injection)
 

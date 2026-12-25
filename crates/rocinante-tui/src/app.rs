@@ -230,6 +230,7 @@ fn activity(name: &str, summary: &str) -> String {
         },
         "grep" | "glob" | "ls" | "lsp" => "searching the code".into(),
         "bash" => "running a command".into(),
+        "check" => "checking the project".into(),
         "browser" => "looking at the page".into(),
         "web_fetch" | "web_search" | "fetch" | "websearch" => "reading up on the web".into(),
         "task" => "waiting on a crew member".into(),
@@ -533,6 +534,10 @@ pub struct ContextBreakdown {
     pub delegation: usize,
     /// PILOT.md project instructions.
     pub pilot: usize,
+    /// The project's own agent instructions (AGENTS.md, CLAUDE.md).
+    pub instructions: usize,
+    /// Which of them were read, for the `/context` row.
+    pub instruction_names: String,
     /// BRAINBOX head injected into the prompt (post-lazy).
     pub brainbox: usize,
     /// Global learned rules/preferences (LESSONS.md).
