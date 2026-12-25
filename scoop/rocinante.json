@@ -1,16 +1,16 @@
 {
-    "version": "1.14.0",
+    "version": "1.14.1",
     "description": "Terminal coding agent for local models with MCP, LSP, and subagents",
     "homepage": "https://github.com/djynnius/rocinante",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/djynnius/rocinante/releases/download/v1.14.0/rocinante-x86_64-pc-windows-msvc.zip",
-            "hash": "7eadbd880e3a1278676ac062fb808e449ffcd6568ee7d6731ff332c2f61b4226"
+            "url": "https://github.com/djynnius/rocinante/releases/download/v1.14.1/rocinante-x86_64-pc-windows-msvc.zip",
+            "hash": "0613c5c95d4c885b8821b578963baf3b5ed3a8dc6d7b1fbb2f6d04c1345d7819"
         },
         "arm64": {
-            "url": "https://github.com/djynnius/rocinante/releases/download/v1.14.0/rocinante-aarch64-pc-windows-msvc.zip",
-            "hash": "5967de22ddb2ffbfa6be4ed9276fb62bd46f56a993371874c15cc017a7a664b4"
+            "url": "https://github.com/djynnius/rocinante/releases/download/v1.14.1/rocinante-aarch64-pc-windows-msvc.zip",
+            "hash": "65e6a2746780b7ede4954927a665e99cb6be4788f7e014949f3dbbee766597f2"
         }
     },
     "bin": "rocinante.exe",
