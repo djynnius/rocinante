@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.17.1] — 2026-12-25
+
+A call stopped before it ran, by a deny rule, a hook or your "no", now
+shows which call it was, in line mode, the TUI and on crew task cards.
+
 ### Fixed
 
 - A call stopped before it ran now shows which call it was: `⏺ bash: npm
