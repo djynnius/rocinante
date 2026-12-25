@@ -202,9 +202,12 @@ pub fn remember_prompt(rule: &str) -> String {
          `## Preferences`, and `## Rules` if not. Decide whether this is a Preference (a \
          taste or default) or a Rule (a hard do/don't) and append ONE concise imperative \
          bullet under the right heading. If a near-equivalent bullet already exists, refine \
-         it in place instead of duplicating. Edit surgically — never reformat or remove \
-         unrelated lines. Re-read the file afterward to confirm it is well-formed. Then tell \
-         the user in one line what you recorded and where."
+         it in place instead of duplicating. Edit surgically: never reformat unrelated lines, \
+         and change no other bullet unless the size limit needs it. The size limit: keep the \
+         whole file under {budget} characters. If this rule would push it past that, shorten \
+         or merge Preferences bullets to make room. Never remove or shorten a Rule. Re-read the file afterward to confirm it is well-formed. Then tell the user in \
+         one line what you recorded and where.",
+        budget = crate::lessons::BUDGET_CHARS,
     )
 }
 
@@ -264,6 +267,10 @@ mod tests {
     #[test]
     fn remember_prompt_and_lessons_section() {
         let p = remember_prompt("always run cargo fmt before committing");
+        assert!(
+            p.contains("under 2500 characters") && p.contains("Never remove or shorten a Rule"),
+            "{p}"
+        );
         assert!(p.contains(".rocinante/LESSONS.md") && p.contains("LESSONS.md"));
         assert!(p.contains("always run cargo fmt"));
         assert!(p.contains("Preference") && p.contains("Rule"));

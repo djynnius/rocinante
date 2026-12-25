@@ -322,10 +322,12 @@ pub async fn build(
     // Global learned rules/preferences, injected in full (small, must be
     // followed every turn). Before BRAINBOX so a project `/clear --all`
     // leaves them intact.
-    if let Some(content) = rocinante_core::lessons::load() {
-        let section = prompt::lessons_section(&content);
+    let mut lessons_notice = None;
+    if let Some(loaded) = rocinante_core::lessons::load() {
+        let section = prompt::lessons_section(&loaded.text);
         breakdown.lessons = estimate_text(&section);
-        breakdown.lessons_preview = Some(content);
+        lessons_notice = loaded.notice();
+        breakdown.lessons_preview = Some(loaded.text);
         system_prompt.push_str(&section);
     }
     // Only the compact head (goals + next steps) is injected; the model reads
@@ -431,6 +433,7 @@ pub async fn build(
     // Providers switched off because their API key isn't set.
     let mut notices = config.keyless_notices();
     notices.extend(instructions_notice);
+    notices.extend(lessons_notice);
     notices.extend(rocinante_core::agent::hooks::Hooks::notices(config));
     notices.extend(brainbox_notice);
     // A one-shot aux prompt (brainbox/lessons/verifier) is ≤ ~6k tokens, so

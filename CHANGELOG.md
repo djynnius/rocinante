@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A full LESSONS.md no longer drops your Rules.** Past its cap, the file
+  was cut off where it entered the prompt, which lost the Rules section at
+  the end first, with no warning. Now Rules go in first, whole lessons are
+  left out from the end of Preferences (never cut mid-sentence), and a
+  startup notice says how many. The cap is 3 KB, up from 2, and
+  `/remember` and the background pass are told to stay under 2,500
+  characters by merging Preferences, never by dropping a Rule.
+
 ## [1.15.0] — 2026-12-25
 
 Hooks: your own commands before a tool call, after an edit, and when a

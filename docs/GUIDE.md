@@ -1257,7 +1257,13 @@ agent files it under `## Preferences` or `## Rules`. It's also grown by a
 **conservative** periodic background pass that records a rule *only* when you
 explicitly stated a preference, corrected the agent, or a mistake recurred —
 never from the model's guesses; a session with no such signal leaves the file
-untouched. Edit or trim the file by hand any time. Config:
+untouched. Edit or trim the file by hand any time.
+
+It's capped at 3 KB. Both `/remember` and the background pass are told to
+stay under 2,500 characters, shortening or merging Preferences to make room
+and never dropping a Rule. If the file is over the cap anyway, your Rules go
+in first and whole lessons are left out from the end of Preferences, never
+cut mid-sentence; a startup notice says how many. Config:
 
 ```toml
 [learning]
