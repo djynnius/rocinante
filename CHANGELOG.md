@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.15.1] — 2026-12-25
+
+A full LESSONS.md can no longer cut off your Rules, and the linter-config
+guard sees lint settings kept inside package.json, pyproject.toml,
+Cargo.toml and similar files.
+
 ### Added
 
 - **The linter-config guard covers settings inside manifests**:
