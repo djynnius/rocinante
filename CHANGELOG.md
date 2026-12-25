@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.14.1] — 2026-12-25
+
+`glob` and `grep` find dotfiles, and `.rocinante/PILOT.md` waits for
+a trusted project like AGENTS.md does.
+
 ### Fixed
 
 - `glob` and `grep` see dotfiles: `.eslintrc.json`, `.prettierrc`,
