@@ -86,21 +86,53 @@ appears in the picker like any local model.
 | `normal` | ✓ | ask | ask | `/mode normal` |
 | `auto` | ✓ | ✓ | ✓ (deny rules still block; asks after outside content) | `/mode auto` |
 | `plan` | ✓ | denied | denied | `/mode plan` |
+| `turbo` | ✓ | ✓ | ✓ (only deny rules block; never asks, not even after outside content) | `/turbo` or `/mode turbo` |
 
 `auto` is hands-off: everything runs without prompts except what your
 `[permissions] deny` rules block — put the guardrails there (e.g.
 `Bash(git push --force:*)`, `Bash(rm -rf:*)`). The one exception: once the
 session has read a web page, an API response or an MCP result, auto mode
 asks before commands (see "Outside content (prompt injection)" below).
+Crew members and `task` subagents follow you into auto (and turbo), the
+outside-content rule included, and back out again the moment you switch; in
+normal and plan they ask as before. Switching to auto while a crew member's
+question is open answers it.
+
+`turbo` grants all access: no permission prompts at all, for the main agent
+and for every crew member and subagent it starts, even after the session has
+read outside content. It skips the pre-action review too, and toolbox
+installs go ahead without asking. Only your `[permissions] deny` rules still
+block. While turbo is on, a red warning stays under the input box (with
+`--no-tui`, the prompt reads `TURBO >`). You only get there on purpose:
+`/turbo` (again, or `/turbo off`, turns it off), `/mode turbo`,
+`--mode turbo`, or `mode = "turbo"` in `~/.rocinante/config.toml`. Shift+Tab
+leaves turbo but never cycles into it, and a project's own
+`.rocinante/config.toml` can't start in it unless you `/trust` the project.
+
 `plan` interrogates before
 planning: the agent investigates read-only, thinks hard about the best
 approach and anticipates the likely problems *and their solutions*, and if
-anything is still unclear asks **up to 5** numbered clarifying questions
-**once** and waits. The plan it then presents names the files to change and
+anything is still unclear asks **up to 5** clarifying questions **once**, with
+the `ask_user` tool. The plan it then presents names the files to change and
 the pitfalls it foresees with how it will handle each — and offers to execute
 it in auto mode.
 
-TUI: Shift+Tab cycles modes, and the switch takes effect **immediately** —
+**Clarifying questions.** Each question comes with 2 to 4 options, and the
+first is the **recommended** one: `fred`, the crew's decider, picks it from
+what the planner found, on your decision model when `[decisions] model` is
+set (else on the session's model), and the card says why or how sure he
+was ("fred's pick: confidence 0.82"; "low confidence" when the model was
+unsure; "the planner suggested …" when the two disagree). Without fred, the
+planner's own first option is the recommendation. In the TUI the questions
+come one at a time on a card: ↑/↓ choose and Enter answers (Enter alone
+takes the recommended one), a number picks directly, **start typing to
+write your own answer** instead (the last row), ← goes back a question, and
+Esc skips one. With `--no-tui`, type the number, your own answer, Enter for
+the recommended option, or `-` to skip. A skipped question tells the planner
+to choose and say so in the plan.
+
+TUI: Shift+Tab cycles modes (normal → auto → plan; from turbo, back to
+normal), and the switch takes effect **immediately** —
 even in the middle of a turn. Switch to `normal` while the agent is working
 and its next edit or command asks first; switch to `auto` and it stops asking
 (a permission question already on screen is answered for you and closes,
@@ -120,7 +152,8 @@ adapts instead of stalling.
 | `/localmodel` | pick a GGUF model from your model folder — run in-process by the embedded llama.cpp (asks for the folder the first time); `/localmodel <name\|path.gguf>` switches directly, `/localmodel alias <alias> <model>` saves an alias, `/localmodel dir [path]` changes the folder (see Local models) |
 | `/ram [low\|medium\|high\|xhigh\|ultra]` | memory profile: how much memory a local model may take. Bare opens the slider (←→ choose, Enter save, Esc cancel); with a name, sets it (see Memory profiles) |
 | `/talk [name]` | hands-free voice: say “Roci”, then speak; a short pause sends it, and replies are read aloud (`/talk Donald` tells the model who is talking; `/talk quiet` / `/talk aloud` switch the spoken replies; `/talk voices` / `/talk voice <name>` choose the voice; `/talk wake <word>` teaches a new wake word; `/talk` again or `/talk off` stops — see Talking) |
-| `/mode normal\|auto\|plan` | switch permission mode |
+| `/mode normal\|auto\|plan\|turbo` | switch permission mode (bare shows the current one) |
+| `/turbo [on\|off]` | turbo: no permission checks at all, crew included (bare toggles); a red warning stays under the input box while it is on |
 | `/think on\|off` | extended thinking (dim reasoning stream) |
 | `/effort [low\|medium\|high]` | reasoning-effort tier (bare shows current; default `high`) |
 | `/submodel [<name>\|clear]` | pin EVERY subagent to one model (bare shows; overrides profiles) |
@@ -146,8 +179,10 @@ adapts instead of stalling.
 | `/mouse [on\|off]` | mouse capture: on (default), the wheel scrolls whatever is under the pointer; off restores native click-drag selection |
 | `/quit` | exit immediately (memory updates happen in the background during the session) |
 
-TUI keys: Enter send · ↑/↓ recall previous prompts (shell-style history,
-your draft is restored on the way back down) · Esc cancel the running turn
+TUI keys: Enter send · ↑/↓ move the cursor a row up or down in the input box;
+from its first row ↑ recalls the previous prompt, and from its last row ↓ the
+next one (shell-style history, your draft is restored on the way back down)
+· Esc cancel the running turn
 (when nothing runs, Esc returns the right pane to status) · PgUp/PgDn scroll
 the transcript · Shift+PgUp/PgDn scroll the right pane · Ctrl+C twice quits. The input box wraps and grows as
 you type (up to 8 rows, then scrolls with the cursor kept visible). When a
@@ -158,11 +193,20 @@ intact and don't submit until you press Enter.
 **Mouse.** The mouse wheel scrolls whatever is under the pointer: over the
 conversation it scrolls the responses, over the right pane it scrolls the crew
 feed or the context breakdown, and over the input box it steps through your
-previous prompts (like ↑/↓). Because Rocinante captures the mouse for this,
-select text with **Shift+drag** (Option+drag in macOS Terminal and iTerm2) and
-copy it with your OS shortcut. `/mouse off` hands the mouse back to the
-terminal for plain click-drag selection (the wheel then recalls prompts
-again); `[defaults] mouse = false` makes that the default.
+previous prompts (like ↑/↓).
+
+**Select, copy and open links.** Drag over the conversation to highlight
+text, then **right-click to copy** it; right-click with nothing selected
+copies the whole message under the pointer (a response as its markdown).
+A click clears the selection. Copying uses the system clipboard (`pbcopy`,
+`wl-copy`, `xclip` or `xsel`, PowerShell on Windows); over SSH, or when
+none works, the terminal's own (OSC 52; in tmux that needs
+`set -g set-clipboard on`). **Ctrl+click** a web address, or a markdown
+link's label, to open it in your browser (an address that wrapped across
+lines counts; only `http`/`https` links open). Shift+drag (Option+drag in
+macOS Terminal and iTerm2) still gives the terminal's own selection. `/mouse
+off` hands the mouse back to the terminal entirely (the wheel then recalls
+prompts again); `[defaults] mouse = false` makes that the default.
 
 **`@` file references.** Type `@` followed by part of a path to reference a
 file or folder from the project. A cyan overlay lists matches (gitignore-aware,
@@ -603,7 +647,7 @@ restart.
 ```toml
 [defaults]
 # model = "qwen3:8b"      # start here when no model is remembered (optional)
-mode = "normal"           # normal | auto | plan
+mode = "normal"           # normal | auto | plan | turbo (no permission checks)
 num_ctx = 131072          # most context wanted: local models get what fits; cloud see Memory profiles
 keep_alive = "10m"        # Ollama model residency
 think = false             # extended thinking by default (local models)
@@ -715,7 +759,7 @@ batch_size = 16           # questions per payload to the decision model
 
 [toolbox]                 # see Toolbox
 dir = "~/.rocinante/bin"  # installs land here; prepended to PATH for bash
-auto_install = "ask"      # ask | never | always (always only in auto mode)
+auto_install = "ask"      # ask | never | always (always only in auto mode; turbo never asks)
 
 [voice]                   # see Talking
 stt_model = "base.en"     # tiny.en | base.en | small.en
@@ -803,7 +847,8 @@ transcript. The sidebar's AGENTS section lists **your** `[agents.*]`
 profiles all the time; built-in crew members appear only while working — an
 animated spinner with a live instance count (`⠙ miller ×4`) during a
 parallel fan-out, `✓` after finishing this turn — and disappear when idle.
-Permission asks bubble up tagged with the agent name. Multiple read-only
+Permission asks bubble up tagged with the agent name (in auto and turbo the
+crew follows your mode, so they don't ask). Multiple read-only
 delegations issued together run in parallel, and the residency gate stops
 two big local models from thrashing (below).
 
@@ -1296,7 +1341,8 @@ the badge plus the critic's bullets in a collapsed dim cell. In `--no-tui`
 mode, `badge` prints `[scrutiny] revised once` and `findings` also prints the
 drafts and the critique.
 
-**Pre-action review** (`actions = "risky"`, off by default): in auto mode,
+**Pre-action review** (`actions = "risky"`, off by default): in auto mode
+(not in turbo),
 before running a `bash` command that no allow rule covers, or an edit or
 write longer than `risky_edit_lines`, the critic is asked whether the action
 is safe and consistent with your ask; a REVISE blocks it and hands the
@@ -1339,7 +1385,8 @@ media jobs: she loads the right skill, installs the tool when needed, and
 checks results numerically.
 
 `auto_install`: `ask` (default) asks before every install, in auto mode too;
-`always` installs without asking, honoured only in auto mode; `never` refuses
+`always` installs without asking, honoured only in auto mode (turbo installs
+without asking whatever this says, except `never`); `never` refuses
 and tells the agent to point you at the release page. Add any other
 cargo-dist-released CLI with `[toolbox.tools.<name>] repo = "owner/name"`
 (optional `version_cmd`, `doctor_cmd`). `[toolbox.tools.pixelox] mcp = true`

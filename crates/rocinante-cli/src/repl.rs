@@ -10,7 +10,8 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use rocinante_core::agent::events::{
-    Addr, AgentEvent, CrewEvent, FrontendReply, PermissionDecision, SLOT_WAIT_TAG, ScrutinyKind,
+    Addr, AgentEvent, AskedQuestion, CrewEvent, FrontendReply, PermissionDecision, QuestionAnswer,
+    SLOT_WAIT_TAG, ScrutinyKind,
 };
 use rocinante_core::config::{AnswerScrutiny, Config, Mode, ScrutinyShow};
 use rocinante_core::interval;
@@ -104,6 +105,9 @@ pub async fn run(
     for notice in &notices {
         println!("\x1b[33m{notice}\x1b[0m");
     }
+    if agent.mode() == Mode::Turbo {
+        println!("{}", turbo_warning());
+    }
 
     let mut loop_state: Option<LoopState> = None;
     loop {
@@ -111,7 +115,11 @@ pub async fn run(
         // keep selecting on this same handle (polling a JoinHandle is
         // cancel-safe), so a partially-typed line is never lost and the
         // prompt is not re-printed.
-        let mut pending = spawn_read_line("\x1b[1m> \x1b[0m");
+        let mut pending = spawn_read_line(if agent.mode() == Mode::Turbo {
+            TURBO_PROMPT
+        } else {
+            "\x1b[1m> \x1b[0m"
+        });
         let line = loop {
             let deadline = loop_state.as_ref().map(|l| l.next_due);
             tokio::select! {
@@ -172,16 +180,23 @@ pub async fn run(
             None => (line.as_str(), ""),
         };
         match cmd {
-            "/mode" => {
-                match arg {
-                    "normal" => agent.set_mode(Mode::Normal),
-                    "auto" => agent.set_mode(Mode::Auto),
-                    "plan" => agent.set_mode(Mode::Plan),
-                    "" => {}
-                    other => {
-                        eprintln!("unknown mode `{other}` (normal | auto | plan)");
+            "/mode" | "/turbo" => {
+                let was = agent.mode();
+                match (cmd, arg) {
+                    ("/turbo", "") if was == Mode::Turbo => agent.set_mode(Mode::Normal),
+                    ("/turbo", "") | ("/turbo", "on") | (_, "turbo") => agent.set_mode(Mode::Turbo),
+                    ("/turbo", "off") => agent.set_mode(Mode::Normal),
+                    ("/mode", "normal") => agent.set_mode(Mode::Normal),
+                    ("/mode", "auto") => agent.set_mode(Mode::Auto),
+                    ("/mode", "plan") => agent.set_mode(Mode::Plan),
+                    ("/mode", "") => {}
+                    (_, other) => {
+                        eprintln!("unknown mode `{other}` (normal | auto | plan | turbo)");
                         continue;
                     }
+                }
+                if agent.mode() == Mode::Turbo && was != Mode::Turbo {
+                    println!("{}", turbo_warning());
                 }
                 println!("mode: {:?}", agent.mode());
                 continue;
@@ -717,6 +732,73 @@ fn sanitize_terminal(s: &str) -> String {
 /// Blocking line read off the runtime. Resolves to None on EOF. Returns the
 /// JoinHandle so the caller can select against it repeatedly without losing
 /// a partially-typed line.
+/// Ask `ask_user`'s questions one by one at the prompt: a number picks an
+/// option, Enter alone the recommended one, `-` skips, anything else is the
+/// user's own answer. End of input skips the rest.
+fn ask_in_line_mode(questions: &[AskedQuestion]) -> Vec<QuestionAnswer> {
+    let mut answers = Vec::new();
+    let total = questions.len();
+    for (n, q) in questions.iter().enumerate() {
+        let of = if total > 1 {
+            format!(" \x1b[90m(question {} of {total})\x1b[0m", n + 1)
+        } else {
+            String::new()
+        };
+        println!(
+            "\x1b[1;35m?\x1b[0m \x1b[1m{}\x1b[0m{of}",
+            sanitize_terminal(&q.question)
+        );
+        for (i, option) in q.options.iter().enumerate() {
+            let mut line = format!("  {}. {}", i + 1, sanitize_terminal(option));
+            if i == 0 && q.recommended {
+                line.push_str("  \x1b[1;32mRecommended\x1b[0m");
+                if let Some(note) = &q.note {
+                    line.push_str(&format!(" \x1b[90m— {}\x1b[0m", sanitize_terminal(note)));
+                }
+            }
+            println!("{line}");
+        }
+        let how = match (q.options.len(), q.recommended) {
+            (0, _) => "Write your answer; '-' skips: ".to_string(),
+            (n, true) => format!("1–{n}, or write your own (Enter = 1, '-' skips): "),
+            (n, false) => format!("1–{n}, or write your own ('-' skips): "),
+        };
+        print!("\x1b[90m{how}\x1b[0m");
+        std::io::stdout().flush().ok();
+        let mut buf = String::new();
+        if std::io::stdin().read_line(&mut buf).unwrap_or(0) == 0 {
+            println!();
+            answers.resize(total, QuestionAnswer::Skipped);
+            return answers;
+        }
+        answers.push(line_answer(buf.trim(), q));
+    }
+    answers
+}
+
+/// One typed reply to a question: see [`ask_in_line_mode`].
+fn line_answer(typed: &str, q: &AskedQuestion) -> QuestionAnswer {
+    match typed {
+        "" if q.recommended && !q.options.is_empty() => QuestionAnswer::Picked(0),
+        "" | "-" => QuestionAnswer::Skipped,
+        t => match t.parse::<usize>() {
+            Ok(n) if (1..=q.options.len()).contains(&n) => QuestionAnswer::Picked(n - 1),
+            _ => QuestionAnswer::Wrote(t.to_string()),
+        },
+    }
+}
+
+/// The prompt while turbo is on: the mode in white on red before `> `.
+const TURBO_PROMPT: &str = "\x1b[1;97;41m TURBO \x1b[0m \x1b[1m> \x1b[0m";
+
+/// Shown when turbo comes on (the TUI keeps it under the input box).
+fn turbo_warning() -> String {
+    format!(
+        "\x1b[1;97;41m {} /turbo leaves it. \x1b[0m",
+        rocinante_core::config::TURBO_WARNING
+    )
+}
+
 fn spawn_read_line(prompt_text: &'static str) -> tokio::task::JoinHandle<Option<String>> {
     tokio::task::spawn_blocking(move || {
         print!("{prompt_text}");
@@ -1138,6 +1220,21 @@ fn spawn_event_printer(
                         })
                         .await;
                 }
+                AgentEvent::QuestionsAsked {
+                    request_id,
+                    questions,
+                } => {
+                    end_text(&mut mid_text);
+                    let answers = tokio::task::spawn_blocking(move || ask_in_line_mode(&questions))
+                        .await
+                        .unwrap_or_default();
+                    let _ = replies
+                        .send(FrontendReply::Answers {
+                            request_id,
+                            answers,
+                        })
+                        .await;
+                }
                 AgentEvent::Usage(u) => {
                     tracing::info!(u.prompt_tokens, u.completion_tokens, "usage");
                 }
@@ -1230,6 +1327,37 @@ fn spawn_event_printer(
 #[cfg(test)]
 mod tests {
     use super::sanitize_terminal;
+
+    #[test]
+    fn a_typed_reply_picks_writes_or_skips() {
+        use super::{QuestionAnswer as A, line_answer};
+        use rocinante_core::agent::events::AskedQuestion;
+        let q = AskedQuestion {
+            question: "DB?".into(),
+            options: vec!["Postgres".into(), "SQLite".into()],
+            recommended: true,
+            note: None,
+        };
+        assert_eq!(
+            line_answer("", &q),
+            A::Picked(0),
+            "Enter takes the recommended"
+        );
+        assert_eq!(line_answer("2", &q), A::Picked(1));
+        assert_eq!(line_answer("3", &q), A::Wrote("3".into()), "not an option");
+        assert_eq!(line_answer("-", &q), A::Skipped);
+        assert_eq!(
+            line_answer("Redis, it's there", &q),
+            A::Wrote("Redis, it's there".into())
+        );
+        let open = AskedQuestion {
+            options: vec![],
+            recommended: false,
+            ..q
+        };
+        assert_eq!(line_answer("", &open), A::Skipped);
+        assert_eq!(line_answer("1", &open), A::Wrote("1".into()));
+    }
 
     #[test]
     fn strips_escapes_keeps_text_and_whitespace() {

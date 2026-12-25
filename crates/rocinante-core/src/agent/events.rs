@@ -62,6 +62,17 @@ pub enum AgentEvent {
     PermissionWithdrawn {
         request_id: Uuid,
     },
+    /// Clarifying questions for the user (`ask_user`). The frontend MUST
+    /// answer with `FrontendReply::Answers`: one answer per question, in
+    /// order.
+    QuestionsAsked {
+        request_id: Uuid,
+        questions: Vec<AskedQuestion>,
+    },
+    /// Open questions no longer need answers (the turn was cancelled).
+    QuestionsWithdrawn {
+        request_id: Uuid,
+    },
     ContextCompacted {
         before_tokens: usize,
         after_tokens: usize,
@@ -205,6 +216,30 @@ pub enum CrewEvent {
     },
 }
 
+/// One clarifying question and the options to pick from. The user may
+/// always write an answer of their own instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedQuestion {
+    pub question: String,
+    /// The recommended option first, when `recommended`.
+    pub options: Vec<String>,
+    /// `options[0]` is the recommended answer.
+    pub recommended: bool,
+    /// Who recommended it, and why or how sure ("fred's pick · confidence
+    /// 0.82"). Show it beside the recommended option.
+    pub note: Option<String>,
+}
+
+/// The user's answer to one clarifying question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionAnswer {
+    /// One of the options, by index.
+    Picked(usize),
+    /// An answer in the user's own words.
+    Wrote(String),
+    Skipped,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PermissionDecision {
     Allow,
@@ -219,6 +254,11 @@ pub enum FrontendReply {
     Permission {
         request_id: Uuid,
         decision: PermissionDecision,
+    },
+    /// The answers to a `QuestionsAsked`, one per question, in order.
+    Answers {
+        request_id: Uuid,
+        answers: Vec<QuestionAnswer>,
     },
 }
 
@@ -242,6 +282,7 @@ impl EventSender {
 #[derive(Default)]
 pub struct ReplyRouter {
     pending: Mutex<HashMap<Uuid, oneshot::Sender<PermissionDecision>>>,
+    questions: Mutex<HashMap<Uuid, oneshot::Sender<Vec<QuestionAnswer>>>>,
 }
 
 impl ReplyRouter {
@@ -263,6 +304,22 @@ impl ReplyRouter {
 
     pub fn forget(&self, request_id: Uuid) {
         self.pending.lock().unwrap().remove(&request_id);
+        self.questions.lock().unwrap().remove(&request_id);
+    }
+
+    /// [`Self::register`] for clarifying questions.
+    pub fn register_questions(&self, request_id: Uuid) -> oneshot::Receiver<Vec<QuestionAnswer>> {
+        let (tx, rx) = oneshot::channel();
+        self.questions.lock().unwrap().insert(request_id, tx);
+        rx
+    }
+
+    pub fn deliver_answers(&self, request_id: Uuid, answers: Vec<QuestionAnswer>) {
+        if let Some(tx) = self.questions.lock().unwrap().remove(&request_id) {
+            let _ = tx.send(answers);
+        } else {
+            tracing::warn!(%request_id, "answers for unknown questions");
+        }
     }
 }
 
@@ -295,6 +352,12 @@ pub fn channel_pair() -> (AgentChannels, FrontendHandle) {
                     decision,
                 } => {
                     dispatcher_router.deliver(request_id, decision);
+                }
+                FrontendReply::Answers {
+                    request_id,
+                    answers,
+                } => {
+                    dispatcher_router.deliver_answers(request_id, answers);
                 }
             }
         }

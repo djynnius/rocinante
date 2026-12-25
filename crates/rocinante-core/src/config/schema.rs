@@ -134,12 +134,29 @@ impl Default for Defaults {
     }
 }
 
+/// The warning shown for as long as turbo is on; each frontend adds how to
+/// leave it.
+pub const TURBO_WARNING: &str = "⚠ TURBO: no restrictions. Every command, edit and crew action runs \
+     without asking, even after web or MCP content. Only your deny rules still apply.";
+
+/// [`TURBO_WARNING`] shorter and shorter, for narrower screens.
+pub const TURBO_WARNING_SHORT: &str = "⚠ TURBO: no restrictions. Everything runs without asking (deny rules still apply). /turbo leaves it.";
+pub const TURBO_WARNING_MEDIUM: &str =
+    "⚠ TURBO: no restrictions, nothing asks first · /turbo leaves it";
+pub const TURBO_WARNING_TINY: &str = "⚠ TURBO: no restrictions · /turbo leaves";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Normal,
     Auto,
     Plan,
+    /// No permission checks: every tool call runs without asking, for the
+    /// whole agent tree, even after outside content; only the user's deny
+    /// rules still apply. Entered on purpose (`/turbo`, `/mode turbo`,
+    /// `--mode turbo`, or the user's own config), never by Shift+Tab, and
+    /// never from an untrusted project's config.
+    Turbo,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

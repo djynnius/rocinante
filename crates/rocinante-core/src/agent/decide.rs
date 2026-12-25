@@ -114,6 +114,126 @@ impl DecideTool {
         let size = if configured { d.batch_size } else { None };
         size.filter(|n| *n > 0).unwrap_or(DEFAULT_BATCH)
     }
+
+    /// fred, on a chat model, answers every question: payloads of `size`,
+    /// and what didn't fit asked again once. Also what each question's first
+    /// answer that didn't fit said. Err when fred failed outright.
+    async fn ask_fred(
+        &self,
+        on: &str,
+        size: usize,
+        questions: &[Question],
+        context: Option<&str>,
+        model: Option<&str>,
+        ctx: &ToolCtx,
+    ) -> Result<(Vec<Answer>, Vec<Option<String>>), String> {
+        let mut answers = vec![Answer::Missing; questions.len()];
+        let mut first_said: Vec<Option<String>> = vec![None; questions.len()];
+        let mut open: Vec<usize> = (0..questions.len()).collect();
+        for retry in [false, true] {
+            let mut still_open = Vec::new();
+            for chunk in open.chunks(size) {
+                let batch: Vec<&Question> = chunk.iter().map(|&i| &questions[i]).collect();
+                let mut call = json!({
+                    "agent": FRED,
+                    "prompt": batch_prompt(context, &batch, retry),
+                });
+                if let Some(m) = model {
+                    call["model"] = json!(m);
+                }
+                let mut out = self.task.run(call, ctx).await;
+                // Saying nothing answers nothing: those are asked again.
+                if out.is_error && out.content == NO_REPORT {
+                    out = ToolOutput::ok("");
+                }
+                if out.is_error {
+                    return Err(format!("fred could not decide on `{on}`: {}", out.content));
+                }
+                for (&i, answer) in chunk.iter().zip(read_answers(&out.content, &batch)) {
+                    if let Answer::Invalid { said } = &answer
+                        && first_said[i].is_none()
+                    {
+                        first_said[i] = Some(said.clone());
+                    }
+                    if !matches!(answer, Answer::Decided { .. }) {
+                        still_open.push(i);
+                    }
+                    answers[i] = answer;
+                }
+            }
+            open = still_open;
+            if open.is_empty() {
+                break;
+            }
+        }
+        Ok((answers, first_said))
+    }
+
+    /// fred's pick for each question, on the configured decision model (or
+    /// the session's), as data: None where fred gave no answer of the right
+    /// form. Err when fred can't decide at all (not aboard, the model is
+    /// missing or failed).
+    pub async fn picks(
+        &self,
+        questions: &[Question],
+        context: Option<&str>,
+        ctx: &ToolCtx,
+    ) -> Result<Vec<Option<Pick>>, String> {
+        if !self.config.agents.contains_key(FRED) {
+            return Err("fred is not aboard (the built-in crew is off)".into());
+        }
+        let on = self.task.planned_model(FRED, None);
+        let size = self.batch_size(&on, None);
+        match Backend::find(&self.config, &on).await {
+            Ok(Some(backend)) => {
+                let (verdicts, _) = verdicts_with(&backend, size, questions, context)
+                    .await
+                    .map_err(|e| format!("{} could not decide: {e}", backend.label()))?;
+                return Ok(verdicts
+                    .into_iter()
+                    .map(|v| match v {
+                        Verdict::Decided {
+                            value,
+                            detail,
+                            unsure,
+                        } => Some(Pick {
+                            value,
+                            note: (!detail.is_empty()).then_some(detail),
+                            unsure,
+                        }),
+                        Verdict::Undecided(_) => None,
+                    })
+                    .collect());
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("model `{on}` is not available for decisions: {e}")),
+        }
+        let (answers, _) = self
+            .ask_fred(&on, size, questions, context, None, ctx)
+            .await?;
+        Ok(answers
+            .into_iter()
+            .map(|a| match a {
+                Answer::Decided { value, why } => Some(Pick {
+                    value,
+                    note: why,
+                    unsure: false,
+                }),
+                _ => None,
+            })
+            .collect())
+    }
+}
+
+/// fred's answer to one question, as data (see [`DecideTool::picks`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pick {
+    /// The answer, spelled as the question's options spell it.
+    pub value: String,
+    /// fred's reason, or how sure a decision model was.
+    pub note: Option<String>,
+    /// A decision model was unsure.
+    pub unsure: bool,
 }
 
 #[async_trait]
@@ -223,49 +343,15 @@ impl Tool for DecideTool {
             return ToolOutput::error(format!("model `{m}` is not available for decisions: {e}"));
         }
 
-        let mut answers = vec![Answer::Missing; questions.len()];
-        let mut first_said: Vec<Option<String>> = vec![None; questions.len()];
-        let mut open: Vec<usize> = (0..questions.len()).collect();
-        for retry in [false, true] {
-            let mut still_open = Vec::new();
-            for chunk in open.chunks(size) {
-                let batch: Vec<&Question> = chunk.iter().map(|&i| &questions[i]).collect();
-                let mut call = json!({
-                    "agent": FRED,
-                    "prompt": batch_prompt(context, &batch, retry),
-                });
-                if let Some(m) = model {
-                    call["model"] = json!(m);
-                }
-                let mut out = self.task.run(call, ctx).await;
-                // Saying nothing answers nothing: those are asked again.
-                if out.is_error && out.content == NO_REPORT {
-                    out = ToolOutput::ok("");
-                }
-                if out.is_error {
-                    return ToolOutput::error(format!(
-                        "fred could not decide on `{on}`: {}{}",
-                        out.content,
-                        config_hint(&self.config, model)
-                    ));
-                }
-                for (&i, answer) in chunk.iter().zip(read_answers(&out.content, &batch)) {
-                    if let Answer::Invalid { said } = &answer
-                        && first_said[i].is_none()
-                    {
-                        first_said[i] = Some(said.clone());
-                    }
-                    if !matches!(answer, Answer::Decided { .. }) {
-                        still_open.push(i);
-                    }
-                    answers[i] = answer;
-                }
+        let (answers, first_said) = match self
+            .ask_fred(&on, size, &questions, context, model, ctx)
+            .await
+        {
+            Ok(got) => got,
+            Err(e) => {
+                return ToolOutput::error(format!("{e}{}", config_hint(&self.config, model)));
             }
-            open = still_open;
-            if open.is_empty() {
-                break;
-            }
-        }
+        };
         let head = match questions.len().div_ceil(size) {
             1 => format!("fred decided on {on}:"),
             n => format!(
@@ -358,6 +444,26 @@ async fn decide_with(
     questions: &[Question],
     context: Option<&str>,
 ) -> Result<ToolOutput, String> {
+    let (verdicts, wire_len) = verdicts_with(backend, size, questions, context).await?;
+    let payloads = wire_len.div_ceil(size);
+    let head = match payloads {
+        0 | 1 => format!("{} decided:", backend.label()),
+        n => format!(
+            "{} decided ({wire_len} questions in {n} payloads of at most {size}):",
+            backend.label(),
+        ),
+    };
+    Ok(ToolOutput::ok(model_report(&head, questions, &verdicts)))
+}
+
+/// What `backend` said about each question, and how many System One
+/// questions they became. Err when no payload got an answer.
+async fn verdicts_with(
+    backend: &Backend,
+    size: usize,
+    questions: &[Question],
+    context: Option<&str>,
+) -> Result<(Vec<Verdict>, usize), String> {
     let mut wire: Vec<WireQuestion> = Vec::new();
     let mut plans: Vec<Result<std::ops::Range<usize>, &'static str>> = Vec::new();
     for q in questions {
@@ -416,15 +522,7 @@ async fn decide_with(
             Err(why) => Verdict::Undecided((*why).to_string()),
         })
         .collect();
-    let head = match payloads {
-        0 | 1 => format!("{} decided:", backend.label()),
-        n => format!(
-            "{} decided ({} questions in {n} payloads of at most {size}):",
-            backend.label(),
-            wire.len()
-        ),
-    };
-    Ok(ToolOutput::ok(model_report(&head, questions, &verdicts)))
+    Ok((verdicts, wire.len()))
 }
 
 /// Read the System One answers to one question.
@@ -717,7 +815,7 @@ fn kind_name(name: &str) -> Option<&'static str> {
     })
 }
 
-fn options_of(value: &Value) -> Vec<String> {
+pub(crate) fn options_of(value: &Value) -> Vec<String> {
     let raw: Vec<String> = match value {
         Value::Array(a) => a
             .iter()
@@ -746,7 +844,7 @@ fn split_options(s: &str) -> Vec<String> {
 }
 
 /// `Deploy now? [yes | no]` (or `(yes/no)`) → the question and its options.
-fn split_inline(s: &str) -> (String, Vec<String>) {
+pub(crate) fn split_inline(s: &str) -> (String, Vec<String>) {
     let s = s.trim();
     for (open, close) in [('[', ']'), ('(', ')')] {
         if s.ends_with(close)
@@ -1022,7 +1120,7 @@ fn report(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent::events::{EventSender, ReplyRouter};
     use crate::permissions::PermissionEngine;
@@ -1035,9 +1133,9 @@ mod tests {
     use std::sync::Mutex;
 
     /// Answers with the next scripted reply and keeps each payload it got.
-    struct Scripted {
+    pub(crate) struct Scripted {
         replies: Mutex<VecDeque<&'static str>>,
-        payloads: Mutex<Vec<String>>,
+        pub(crate) payloads: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -1074,7 +1172,7 @@ mod tests {
 
     /// The `decide` tool on a crew whose fred answers with `replies`, under
     /// this user config.
-    fn fred_answering(
+    pub(crate) fn fred_answering(
         user_config: &str,
         replies: &[&'static str],
     ) -> (DecideTool, Arc<Scripted>, tempfile::TempDir) {
@@ -1103,7 +1201,7 @@ mod tests {
         (DecideTool::new(Arc::new(task), config), provider, dir)
     }
 
-    fn ctx() -> ToolCtx {
+    pub(crate) fn ctx() -> ToolCtx {
         let (tx, _) = tokio::sync::broadcast::channel(1024);
         ToolCtx {
             cwd: std::env::temp_dir(),
@@ -1663,6 +1761,50 @@ mod tests {
 
     fn on_systemone(url: &str, extra: &str) -> String {
         format!("[providers.openjev]\ntype = \"systemone\"\nbase_url = \"{url}\"\n\n{extra}")
+    }
+
+    /// `ask_user`'s recommendations: fred's picks as data, on a decision
+    /// model with how sure it was, and on a chat model with fred's reason.
+    #[tokio::test]
+    async fn picks_come_back_as_data_on_either_kind_of_model() {
+        let (url, _bodies) = spawn_systemone(Mock::Answer).await;
+        let (decide, _fred, _dir) = fred_answering(
+            &on_systemone(&url, "[decisions]\nmodel = \"openjev/jev-latest\"\n"),
+            &[],
+        );
+        let route = Question {
+            text: "Route?".into(),
+            kind: Kind::Choice(vec!["shipping".into(), "billing".into()]),
+        };
+        let picks = decide
+            .picks(std::slice::from_ref(&route), Some("the ticket"), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            picks,
+            [Some(Pick {
+                value: "billing".into(),
+                note: Some("confidence 0.90".into()),
+                unsure: false,
+            })]
+        );
+
+        let (decide, _fred, _dir) = fred_answering("", &["1: shipping - it is a parcel"]);
+        let picks = decide.picks(&[route], None, &ctx()).await.unwrap();
+        assert_eq!(
+            picks,
+            [Some(Pick {
+                value: "shipping".into(),
+                note: Some("it is a parcel".into()),
+                unsure: false,
+            })]
+        );
+
+        let (decide, _fred, _dir) = fred_answering("[defaults]\nbuiltin_agents = false\n", &[]);
+        assert!(
+            decide.picks(&[], None, &ctx()).await.is_err(),
+            "no fred, no picks"
+        );
     }
 
     #[tokio::test]

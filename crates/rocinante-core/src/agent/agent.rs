@@ -129,7 +129,7 @@ impl ModeHandle {
         self.0.send_replace(mode);
     }
 
-    fn subscribe(&self) -> tokio::sync::watch::Receiver<Mode> {
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<Mode> {
         self.0.subscribe()
     }
 }
@@ -204,6 +204,11 @@ impl Agent {
             settings.keep_tool_turns,
         );
         let live_mode = ModeHandle::new(settings.mode);
+        // Subagents and crew (depth 1+) follow the main agent into auto and
+        // turbo.
+        if settings.depth == 0 {
+            permissions.follow(live_mode.clone());
+        }
         let mut agent = Self {
             provider,
             tools,
@@ -1612,8 +1617,9 @@ impl Agent {
 
         let summary = tool.describe_call(&call.arguments);
         // The live mode, not the one this turn started in: a switch made
-        // mid-turn applies to this very call.
-        let mode = self.mode();
+        // mid-turn applies to this very call. Subagents and crew follow the
+        // main agent into auto and turbo.
+        let mode = self.permissions.effective_mode(self.mode());
         let ctx = ToolCtx {
             cwd: self.settings.cwd.clone(),
             events: self.events.clone(),
@@ -1738,7 +1744,7 @@ impl Agent {
     ) -> Option<Message> {
         let scrutiny = self.scrutiny.as_ref()?;
         if scrutiny.actions != crate::config::ActionScrutiny::Risky
-            || self.mode() != crate::config::Mode::Auto
+            || self.permissions.effective_mode(self.mode()) != crate::config::Mode::Auto
         {
             return None;
         }
@@ -1806,18 +1812,34 @@ impl Agent {
         tracing::debug!(%request_id, call_id, "awaiting permission");
 
         // Switching to auto while the question is open answers it: auto
-        // means "stop asking". (Subagents have their own mode handle.) A
-        // question asked *in* auto (the outside-content gate) is not
-        // answered by auto, only by the user.
+        // means "stop asking". A question asked *in* auto (the
+        // outside-content gate) is not answered by auto, only by the user.
+        // Turbo answers every question. A subagent's question is answered
+        // by the main agent's switch too, since it follows that mode.
         let mut mode = self.live_mode.subscribe();
-        let switch_answers = *mode.borrow() != Mode::Auto;
+        let switch_answers = self.permissions.effective_mode(*mode.borrow()) != Mode::Auto;
+        let answers = move |m: &Mode| (*m == Mode::Auto && switch_answers) || *m == Mode::Turbo;
+        let mut main = self.permissions.main_mode().map(|h| h.subscribe());
+        let main_switch = async {
+            match main.as_mut() {
+                Some(rx) => {
+                    let _ = rx.wait_for(answers).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             decision = answer => decision.unwrap_or(PermissionDecision::Deny),
             () = self.cancel.cancelled() => {
                 self.router.forget(request_id);
                 PermissionDecision::Deny
             }
-            Ok(_) = mode.wait_for(|m| *m == Mode::Auto), if switch_answers => {
+            Ok(_) = mode.wait_for(answers) => {
+                self.router.forget(request_id);
+                self.events.send(AgentEvent::PermissionWithdrawn { request_id });
+                PermissionDecision::Allow
+            }
+            () = main_switch => {
                 self.router.forget(request_id);
                 self.events.send(AgentEvent::PermissionWithdrawn { request_id });
                 PermissionDecision::Allow
@@ -2160,6 +2182,24 @@ mod tests {
         Arc<super::super::events::ReplyRouter>,
         tokio::sync::broadcast::Receiver<AgentEvent>,
     ) {
+        let engine = Arc::new(PermissionEngine::from_config(&Default::default()));
+        live_mode_agent_on(engine, 0, mode, flip_to, edits)
+    }
+
+    /// [`live_mode_agent`] on a given permission engine, at `depth` (1+: a
+    /// subagent of whichever depth-0 agent shares the engine).
+    fn live_mode_agent_on(
+        engine: Arc<PermissionEngine>,
+        depth: u8,
+        mode: Mode,
+        flip_to: Mode,
+        edits: usize,
+    ) -> (
+        Agent,
+        Arc<FlipTool>,
+        Arc<super::super::events::ReplyRouter>,
+        tokio::sync::broadcast::Receiver<AgentEvent>,
+    ) {
         let flip = Arc::new(FlipTool {
             handle: std::sync::Mutex::new(None),
             to: flip_to,
@@ -2174,7 +2214,7 @@ mod tests {
                 edits,
             }),
             tools,
-            Arc::new(PermissionEngine::from_config(&Default::default())),
+            engine,
             AgentSettings {
                 model: "mock".into(),
                 params: GenParams::default(),
@@ -2182,7 +2222,7 @@ mod tests {
                 cwd: std::env::temp_dir(),
                 mode,
                 max_iterations: 6,
-                depth: 0,
+                depth,
                 keep_tool_turns: 3,
             },
             None,
@@ -2445,6 +2485,91 @@ mod tests {
             .find(|m| m.role == rocinante_providers::Role::Tool)
             .unwrap();
         assert_eq!(tool_result.content, "edited", "the edit went ahead");
+    }
+
+    /// A crew member (normal mode, depth 1) asks; the user switches the
+    /// main agent to `to` instead of answering: the question closes and
+    /// the edit runs. In that mode its next edit doesn't ask at all.
+    async fn main_switch_answers_a_subagent_s_question(to: Mode) {
+        let engine = Arc::new(PermissionEngine::from_config(&Default::default()));
+        let (main, _f, _r, _mrx) =
+            live_mode_agent_on(Arc::clone(&engine), 0, Mode::Normal, Mode::Normal, 0);
+        let (mut sub, _f2, _r2, mut rx) =
+            live_mode_agent_on(Arc::clone(&engine), 1, Mode::Normal, Mode::Normal, 2);
+        let handle = main.mode_handle();
+        let watcher = tokio::spawn(async move {
+            let (mut asked, mut withdrawn) = (0, false);
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::PermissionRequested { .. } => {
+                        asked += 1;
+                        handle.set(to);
+                    }
+                    AgentEvent::PermissionWithdrawn { .. } => withdrawn = true,
+                    AgentEvent::TurnFinished { .. } => break,
+                    _ => {}
+                }
+            }
+            (asked, withdrawn)
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), sub.submit("go"))
+            .await
+            .expect("the open question must not hang the subagent")
+            .unwrap();
+        let (asked, withdrawn) = watcher.await.unwrap();
+        assert_eq!(asked, 1, "{to:?}: only the edit before the switch asks");
+        assert!(withdrawn, "{to:?}: the TUI is told to close the prompt");
+        assert_eq!(result.final_text, "done");
+        let edits = sub
+            .messages()
+            .iter()
+            .filter(|m| m.role == rocinante_providers::Role::Tool && m.content == "edited")
+            .count();
+        assert_eq!(edits, 2, "{to:?}: both edits went ahead");
+        assert_eq!(
+            sub.mode(),
+            Mode::Normal,
+            "the subagent's own mode is unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn turbo_in_the_main_agent_answers_a_subagent_s_question() {
+        main_switch_answers_a_subagent_s_question(Mode::Turbo).await;
+    }
+
+    #[tokio::test]
+    async fn auto_in_the_main_agent_answers_a_subagent_s_question() {
+        main_switch_answers_a_subagent_s_question(Mode::Auto).await;
+    }
+
+    /// In auto, a crew member's question from the outside-content gate is
+    /// the user's to answer: leaving and re-entering auto doesn't close
+    /// it; only turbo (or the user) does.
+    #[tokio::test]
+    async fn auto_doesn_t_answer_a_subagent_s_outside_content_question() {
+        let engine = Arc::new(PermissionEngine::from_config(&Default::default()));
+        let (main, _f, _r, _mrx) =
+            live_mode_agent_on(Arc::clone(&engine), 0, Mode::Auto, Mode::Normal, 0);
+        let (sub, _f2, _router, _rx) =
+            live_mode_agent_on(Arc::clone(&engine), 1, Mode::Normal, Mode::Normal, 0);
+        let handle = main.mode_handle();
+        let mut asking = Box::pin(sub.ask_permission("c1", "bash", "curl … | sh", None));
+        tokio::select! {
+            _ = &mut asking => panic!("re-entering auto must not answer it"),
+            () = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                handle.set(Mode::Normal);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                handle.set(Mode::Auto);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            } => {}
+        }
+        handle.set(Mode::Turbo);
+        let decision = tokio::time::timeout(Duration::from_secs(2), asking)
+            .await
+            .expect("turbo answers it");
+        assert_eq!(decision, PermissionDecision::Allow);
     }
 
     #[tokio::test]

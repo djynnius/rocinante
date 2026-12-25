@@ -13,8 +13,9 @@ use rocinante_core::agent::events::{Addr, MemberStatus};
 
 use crate::app::{
     App, Cell, FileCompleter, MARGIN_X, MARGIN_Y, MAX_INPUT_ROWS, ModelPicker, PermissionPrompt,
-    QUIT_WINDOW, RamSlider, RightPane, SIDEBAR_GAP, SIDEBAR_WIDTH, STATUS_HEIGHT, VoiceState,
-    VoiceView, member_status_text, transcript_lines, wrap_text,
+    QUIT_WINDOW, QuestionCard, RamSlider, RightPane, SIDEBAR_GAP, SIDEBAR_WIDTH, STATUS_HEIGHT,
+    Selection, TranscriptView, VoiceState, VoiceView, member_status_text, transcript_lines,
+    wrap_text,
 };
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -55,15 +56,20 @@ pub fn view(app: &App, frame: &mut Frame) {
     } else {
         (inner, None)
     };
-    let [transcript_area, input_area, status_area] = Layout::vertical([
+    let turbo = app.mode == Mode::Turbo;
+    let [transcript_area, input_area, turbo_area, status_area] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(app.input_box_height(main_area.width)),
+        Constraint::Length(u16::from(turbo)),
         Constraint::Length(STATUS_HEIGHT),
     ])
     .areas(main_area);
 
     draw_transcript(app, frame, transcript_area);
     draw_input(app, frame, input_area);
+    if turbo {
+        draw_turbo_warning(frame, turbo_area);
+    }
     // The status line stays slim only when the status pane carries the
     // model/mode/tokens.
     let status_pane = sidebar_area.is_some() && app.right_pane == RightPane::Status;
@@ -98,9 +104,133 @@ pub fn view(app: &App, frame: &mut Frame) {
     if let Some(completer) = &app.file_completer {
         draw_file_completer(completer, frame);
     }
+    if let Some(card) = app.question_cards.front() {
+        draw_question_card(card, frame);
+    }
     if let Some(prompt) = app.permissions.front() {
         draw_permission_modal(prompt, app.permission_scroll, frame);
     }
+}
+
+/// The lines of a question card's body: the question, its options (the
+/// recommended one tagged, with who recommended it), the user's own
+/// answer, and the keys.
+fn question_card_lines(card: &QuestionCard, width: usize) -> Vec<Line<'static>> {
+    let q = card.current();
+    let mut lines: Vec<Line> = wrap_text(&q.question, width)
+        .into_iter()
+        .map(|l| Line::styled(l, Style::new().add_modifier(Modifier::BOLD)))
+        .collect();
+    lines.push(Line::from(""));
+    let pick = Style::new().fg(BRAND_MAGENTA).add_modifier(Modifier::BOLD);
+    let dim = Style::new().fg(Color::DarkGray);
+    let green = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
+    let indent = "     ";
+    let row = |n: usize, selected: bool| {
+        let marker = if selected { "› " } else { "  " };
+        Span::styled(
+            format!("{marker}{n}. "),
+            if selected { pick } else { Style::new() },
+        )
+    };
+    let text_width = width.saturating_sub(indent.len()).max(8);
+    for (i, option) in q.options.iter().enumerate() {
+        let selected = card.selected == i;
+        let style = if selected { pick } else { Style::new() };
+        let tag = (i == 0 && q.recommended).then_some("  Recommended");
+        let wrapped = wrap_text(option, text_width.saturating_sub(tag.map_or(0, str::len)));
+        for (j, part) in wrapped.into_iter().enumerate() {
+            let mut spans = if j == 0 {
+                vec![row(i + 1, selected)]
+            } else {
+                vec![Span::raw(indent)]
+            };
+            spans.push(Span::styled(part, style));
+            if j == 0
+                && let Some(tag) = tag
+            {
+                spans.push(Span::styled(tag, green));
+            }
+            lines.push(Line::from(spans));
+        }
+        if i == 0
+            && q.recommended
+            && let Some(note) = &q.note
+        {
+            for part in wrap_text(note, text_width) {
+                lines.push(Line::from(vec![Span::raw(indent), Span::styled(part, dim)]));
+            }
+        }
+    }
+    let own = card.own_row();
+    let selected = card.selected == own;
+    let mut spans = vec![row(own + 1, selected)];
+    if card.draft.is_empty() {
+        spans.push(Span::styled(
+            "Write your own answer…",
+            if selected { pick } else { dim },
+        ));
+        if selected {
+            spans.push(Span::styled("▌", pick));
+        }
+        lines.push(Line::from(spans));
+    } else {
+        // The end of a long answer stays in view.
+        let shown: String = {
+            let chars: Vec<char> = card.draft.chars().collect();
+            let room = text_width.saturating_sub(1);
+            let start = chars.len().saturating_sub(room);
+            let mut t: String = chars[start..].iter().collect();
+            if start > 0 {
+                t.replace_range(..t.chars().next().map_or(0, char::len_utf8), "…");
+            }
+            t
+        };
+        spans.push(Span::styled(shown, Style::new().fg(Color::White)));
+        if selected {
+            spans.push(Span::styled("▌", pick));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+    let mut keys = String::from("↑↓ choose · Enter answer");
+    if !q.options.is_empty() {
+        keys.push_str(&format!(" · 1–{own} pick"));
+    }
+    keys.push_str(" · type your own · Esc skip");
+    if card.at > 0 {
+        keys.push_str(" · ← back");
+    }
+    for part in wrap_text(&keys, width) {
+        lines.push(Line::styled(part, dim));
+    }
+    lines
+}
+
+fn draw_question_card(card: &QuestionCard, frame: &mut Frame) {
+    let area = frame.area();
+    let width = area.width.saturating_sub(6).clamp(24, 84);
+    let lines = question_card_lines(card, width.saturating_sub(4) as usize);
+    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let rect = centered(area, width, height);
+    let total = card.questions.len();
+    let title = if total == 1 {
+        " question ".to_string()
+    } else {
+        format!(" question {} of {total} ", card.at + 1)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(BRAND_MAGENTA))
+        .padding(Padding::horizontal(1))
+        .title(title);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .style(Style::new().bg(POPUP_BG)),
+        rect,
+    );
 }
 
 /// Inset a rect by the chat-view outer margin.
@@ -120,7 +250,44 @@ fn draw_transcript(app: &App, frame: &mut Frame, area: Rect) {
     let end = lines.len() - scroll;
     let start = end.saturating_sub(height);
     let visible: Vec<Line> = lines[start..end].to_vec();
+    app.transcript_view.set(TranscriptView {
+        area,
+        first: start,
+        shown: end - start,
+        width: area.width as usize,
+    });
+    let widths: Vec<usize> = visible.iter().map(Line::width).collect();
     frame.render_widget(Paragraph::new(visible), area);
+    if let Some(sel) = app.selection.filter(|s| !s.is_empty()) {
+        highlight_selection(frame, area, start, &widths, sel);
+    }
+}
+
+/// Selected text: a blue background under it (the text keeps its colors).
+const SELECTION_BG: Color = Color::Rgb(0x26, 0x4F, 0x78);
+
+/// Paint the selection over the drawn transcript: from the anchor to the
+/// head, each line up to its text's end.
+fn highlight_selection(
+    frame: &mut Frame,
+    area: Rect,
+    first: usize,
+    widths: &[usize],
+    sel: Selection,
+) {
+    let ((l0, c0), (l1, c1)) = sel.ordered();
+    let buf = frame.buffer_mut();
+    for (i, &w) in widths.iter().enumerate() {
+        let line = first + i;
+        if line < l0 || line > l1 {
+            continue;
+        }
+        let from = if line == l0 { c0 } else { 0 };
+        let to = if line == l1 { c1.min(w) } else { w };
+        for x in from..to.min(area.width as usize) {
+            buf[(area.x + x as u16, area.y + i as u16)].set_bg(SELECTION_BG);
+        }
+    }
 }
 
 /// Input text with the `▌` cursor inserted, character-wrapped to `width`
@@ -128,12 +295,11 @@ fn draw_transcript(app: &App, frame: &mut Frame, area: Rect) {
 /// cursor row stays visible.
 fn input_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
-    let mut chars: Vec<char> = app.input.text().chars().collect();
-    let cursor = app.input.cursor().min(chars.len());
-    chars.insert(cursor, '▌');
-    let rows: Vec<String> = chars.chunks(width).map(|c| c.iter().collect()).collect();
+    app.input_width.set(width);
+    let chars: Vec<char> = app.input.text().chars().collect();
+    let (rows, cursor_row) = crate::app::input_layout(&chars, app.input.cursor(), width);
     let visible = MAX_INPUT_ROWS.min(rows.len());
-    let end = (cursor / width + 1).max(visible).min(rows.len());
+    let end = (cursor_row + 1).max(visible).min(rows.len());
     rows[end - visible..end]
         .iter()
         .cloned()
@@ -156,7 +322,43 @@ fn mode_badge(mode: Mode) -> (&'static str, Color) {
         Mode::Normal => (" NORMAL ", Color::Rgb(0x90, 0xFC, 0xF9)),
         Mode::Auto => (" AUTO ", Color::Rgb(0xFF, 0x59, 0x64)),
         Mode::Plan => (" PLAN ", Color::Rgb(0xCB, 0x04, 0xA5)),
+        Mode::Turbo => (" TURBO ", TURBO_RED),
     }
+}
+
+/// Turbo's badge and warning: white on a deep red.
+const TURBO_RED: Color = Color::Rgb(0xC0, 0x00, 0x1A);
+
+/// The row under the input box for as long as turbo is on: white, bold, on
+/// red, the whole width (no italics: tmux shows them reversed).
+fn turbo_warning_line(width: u16) -> Line<'static> {
+    use rocinante_core::config::{
+        TURBO_WARNING, TURBO_WARNING_MEDIUM, TURBO_WARNING_SHORT, TURBO_WARNING_TINY,
+    };
+    let width = width as usize;
+    let full = format!("{TURBO_WARNING} /turbo or Shift+Tab leaves it.");
+    let text = [full.as_str(), TURBO_WARNING_SHORT, TURBO_WARNING_MEDIUM]
+        .into_iter()
+        .find(|t| t.chars().count() + 2 <= width)
+        .unwrap_or(TURBO_WARNING_TINY)
+        .to_string();
+    let mut shown: String = text.chars().take(width.saturating_sub(2)).collect();
+    if shown.chars().count() < text.chars().count() {
+        shown.pop();
+        shown.push('…');
+    }
+    let pad = width.saturating_sub(shown.chars().count() + 1);
+    Line::styled(
+        format!(" {shown}{}", " ".repeat(pad)),
+        Style::new()
+            .fg(Color::White)
+            .bg(TURBO_RED)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn draw_turbo_warning(frame: &mut Frame, area: Rect) {
+    frame.render_widget(Paragraph::new(turbo_warning_line(area.width)), area);
 }
 
 /// Legible badge text for a background: black on light colors, white on dark
@@ -527,7 +729,15 @@ fn draw_landing(app: &App, frame: &mut Frame) {
     }
     .intersection(area);
     y += 2; // hints + gap
-    frame.render_widget(Paragraph::new(hints).right_aligned(), hints_rect);
+    // In turbo the warning takes the hints' place, right under the box.
+    if app.mode == Mode::Turbo {
+        frame.render_widget(
+            Paragraph::new(turbo_warning_line(hints_rect.width)),
+            hints_rect,
+        );
+    } else {
+        frame.render_widget(Paragraph::new(hints).right_aligned(), hints_rect);
+    }
 
     // Tip.
     let tip = Line::from(vec![
@@ -1502,6 +1712,158 @@ mod tests {
             for row in g {
                 assert_eq!(row.chars().count(), w, "glyph {c} has ragged rows");
             }
+        }
+    }
+
+    #[test]
+    fn the_selection_is_painted_under_the_text() {
+        let mut a = App::new("m".into(), Mode::Normal, (60, 20), vec![]);
+        a.interacted = true;
+        a.cells.push(Cell::Assistant("alpha beta gamma".into()));
+        let draw = |a: &App| {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+            term.draw(|f| view(a, f)).unwrap();
+            term.backend().buffer().clone()
+        };
+        let buf = draw(&a);
+        let v = a.transcript_view.get();
+        assert_eq!(v.shown, 1, "the view records what it drew");
+        let row = v.area.y;
+        let line: String = (0..60)
+            .map(|x| buf[(x, row)].symbol().to_string())
+            .collect();
+        let beta = line.find("beta").unwrap() as u16 - v.area.x;
+        a.selection = Some(Selection {
+            anchor: (v.first, usize::from(beta)),
+            head: (v.first, usize::from(beta) + 4),
+        });
+        let buf = draw(&a);
+        let bg = |x: u16| buf[(v.area.x + x, row)].bg;
+        assert_eq!(bg(beta), SELECTION_BG);
+        assert_eq!(bg(beta + 3), SELECTION_BG);
+        assert_ne!(
+            bg(beta + 4),
+            SELECTION_BG,
+            "the head's column is not included"
+        );
+        assert_ne!(bg(beta - 1), SELECTION_BG);
+    }
+
+    #[test]
+    fn a_question_card_shows_the_recommendation_and_room_for_your_own() {
+        use rocinante_core::agent::events::AskedQuestion;
+        let mut card = QuestionCard::new(
+            uuid::Uuid::new_v4(),
+            vec![
+                AskedQuestion {
+                    question: "Which database should the cache use?".into(),
+                    options: vec!["Postgres".into(), "SQLite".into()],
+                    recommended: true,
+                    note: Some("fred's pick: needs concurrent writers".into()),
+                },
+                AskedQuestion {
+                    question: "Name?".into(),
+                    options: vec![],
+                    recommended: false,
+                    note: None,
+                },
+            ],
+        );
+        let text = |card: &QuestionCard| -> Vec<String> {
+            question_card_lines(card, 60)
+                .iter()
+                .map(|l| l.to_string())
+                .collect()
+        };
+        let lines = text(&card);
+        assert_eq!(lines[0], "Which database should the cache use?");
+        assert!(
+            lines[2].starts_with("› 1. Postgres") && lines[2].contains("Recommended"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[3].contains("fred's pick: needs concurrent writers"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[4], "  2. SQLite");
+        assert_eq!(lines[5], "  3. Write your own answer…");
+        assert!(lines.join(" ").contains("Esc skip"), "{lines:?}");
+        card.selected = 2;
+        card.draft = "Redis".into();
+        assert_eq!(text(&card)[5], "› 3. Redis▌");
+
+        card.at = 1;
+        card.selected = 0;
+        card.draft.clear();
+        let lines = text(&card);
+        assert_eq!(lines[2], "› 1. Write your own answer…▌", "{lines:?}");
+        assert!(lines.join(" ").contains("← back"), "{lines:?}");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw_question_card(&card, f)).unwrap();
+        let all: String = (0..24)
+            .flat_map(|y| (0..80).map(move |x| (x, y)))
+            .map(|(x, y)| term.backend().buffer()[(x, y)].symbol().to_string())
+            .collect();
+        assert!(all.contains("question 2 of 2"), "{all}");
+    }
+
+    #[test]
+    fn the_turbo_warning_says_as_much_as_fits() {
+        use rocinante_core::config::{
+            TURBO_WARNING, TURBO_WARNING_MEDIUM, TURBO_WARNING_SHORT, TURBO_WARNING_TINY,
+        };
+        let text = |w: u16| turbo_warning_line(w).to_string();
+        assert!(text(200).contains(TURBO_WARNING));
+        assert!(text(110).contains(TURBO_WARNING_SHORT));
+        assert!(text(70).contains(TURBO_WARNING_MEDIUM));
+        assert!(text(50).contains(TURBO_WARNING_TINY));
+        for w in [20u16, 50, 70, 110, 200] {
+            assert_eq!(text(w).chars().count(), w as usize, "fills the row at {w}");
+        }
+    }
+
+    /// While turbo is on, the warning is the row right under the input
+    /// box, on the landing screen and in a session alike.
+    #[test]
+    fn the_turbo_warning_sits_under_the_input_box() {
+        let rows = |app: &App| -> Vec<String> {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| view(app, f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect()
+                })
+                .collect()
+        };
+        for interacted in [false, true] {
+            let mut a = App::new("m".into(), Mode::Turbo, (120, 30), vec![]);
+            a.interacted = interacted;
+            let screen = rows(&a);
+            let at = screen
+                .iter()
+                .position(|r| r.contains("TURBO: no restrictions"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no warning (interacted: {interacted}):\n{}",
+                        screen.join("\n")
+                    )
+                });
+            assert!(
+                screen[at - 1].contains('└'),
+                "the box's bottom edge is just above:\n{}",
+                screen.join("\n")
+            );
+
+            a.mode = Mode::Auto;
+            assert!(
+                !rows(&a).iter().any(|r| r.contains("TURBO")),
+                "gone outside turbo"
+            );
         }
     }
 

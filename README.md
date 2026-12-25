@@ -377,11 +377,14 @@ instructions**: they reach the model fenced and labelled, with HTML comments
 and invisible characters removed, and once a session has read any, auto mode
 asks before running commands until `/clear`. A prompt injection can steer
 what the model wants to do, not what happens without you seeing it.
+(`/turbo` switches all of this off, crew included, for when you want no
+prompts at all: only deny rules still block, and a red warning stays under
+the input box while it is on.)
 
 ```toml
 [defaults]
 # model = "qwen3:8b"    # start here when no model is remembered (optional)
-mode = "normal"         # normal | auto | plan
+mode = "normal"         # normal | auto | plan | turbo (no permission checks)
 num_ctx = 131072        # most context wanted; local models get what fits in memory
 keep_alive = "10m"
 

@@ -208,7 +208,9 @@ pub(crate) fn main_model_ref(
 
 /// Build the agent a profile describes: restricted tools, its system
 /// prompt, `Mode::Normal` (subagents never auto-approve more than the
-/// parent), no session (transcripts live in the parent's).
+/// parent; in auto and turbo they follow the main agent, see
+/// [`PermissionEngine::effective_mode`]), no session (transcripts live in
+/// the parent's).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_subagent(
     config: &Arc<Config>,

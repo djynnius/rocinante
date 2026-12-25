@@ -6,6 +6,48 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.13.0] — 2026-12-24
+
+Turbo mode, a crew that follows auto mode, plan-mode questions with
+options and fred's recommendation, and selecting, copying and opening
+links with the mouse in the TUI.
+
+### Added
+- **Turbo mode.** `/turbo` (or `/mode turbo`, `--mode turbo`, or
+  `mode = "turbo"` in your own config) grants all access: no permission
+  prompts at all, for the main agent and for every crew member and subagent,
+  even after outside content, with no pre-action review. Only your deny
+  rules still block. A red warning stays under the input box for as long
+  as turbo is on (`TURBO >` at the `--no-tui` prompt). Shift+Tab leaves
+  turbo but never cycles into it, and an untrusted project's config can't
+  start in it.
+- **`/mode` in the TUI** (it was only in `--no-tui`); bare `/mode` shows the
+  current mode.
+- **Plan mode asks with options, fred recommending.** Its clarifying
+  questions (up to 5) now come through a new `ask_user` tool, each with 2 to
+  4 options. `fred` picks the recommended one first, on your decision model
+  when one is set, and says why or how sure he was. You can always write
+  your own answer, or skip a question. In the TUI the questions come one at
+  a time on a card; with `--no-tui`, at the prompt.
+- **Select and copy in the TUI.** Drag over the conversation to highlight
+  text, right-click to copy it (with nothing selected, right-click copies
+  the message under the pointer). The system clipboard is used, or the
+  terminal's (OSC 52) over SSH.
+- **Ctrl+click opens links** in responses: web addresses (also ones that
+  wrapped across lines) and markdown link labels.
+
+### Changed
+- **↑/↓ move within a multi-row input** first: from the first row ↑ recalls
+  the previous prompt, from the last row ↓ the next. The input box also
+  breaks pasted text at its newlines now.
+- **The crew follows auto mode.** Crew members and `task` subagents always
+  ran in normal mode, so in auto every edit or command they made still asked
+  you. They now follow the main agent into auto (and turbo) and back out the
+  moment you switch, so auto stops asking for them too. The outside-content
+  rule still applies to them: after web or MCP content, their commands ask,
+  as yours do. Switching to auto while a crew member's question is open
+  answers it.
+
 ## [1.12.2] — 2026-12-24
 
 A model whose key is missing says so at startup instead of failing at the

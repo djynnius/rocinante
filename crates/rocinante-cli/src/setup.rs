@@ -207,6 +207,7 @@ pub async fn build(
         )
     });
     let mut tools = ToolRegistry::core();
+    let mut decider = None;
     if !config.agents.is_empty() {
         let mut task = TaskTool::new(
             Arc::clone(&shared_config),
@@ -222,12 +223,16 @@ pub async fn build(
         tools.register(Arc::clone(&task) as Arc<dyn rocinante_core::tools::Tool>);
         // Decisions go to fred through `task`, so `decide` needs both.
         if config.agents.contains_key(rocinante_core::config::FRED) {
-            tools.register(Arc::new(rocinante_core::agent::decide::DecideTool::new(
+            let decide = Arc::new(rocinante_core::agent::decide::DecideTool::new(
                 task,
                 Arc::clone(&shared_config),
-            )));
+            ));
+            tools.register(Arc::clone(&decide) as Arc<dyn rocinante_core::tools::Tool>);
+            decider = Some(decide);
         }
     }
+    // Clarifying questions for the user (plan mode's), fred recommending.
+    tools.register(Arc::new(rocinante_core::agent::ask::AskTool::new(decider)));
     tools.register(Arc::new(rocinante_core::toolbox::ToolboxTool::new(config)));
     // This project's pages in Rocinante's own Chrome window, when a
     // Chrome-family browser is installed.

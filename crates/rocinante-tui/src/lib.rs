@@ -3,6 +3,7 @@
 //! driver task because `Agent::submit` needs `&mut self` for a whole turn.
 
 mod app;
+mod desktop;
 mod driver;
 mod highlight;
 mod picker;
@@ -648,6 +649,29 @@ async fn event_loop(
                         .send(FrontendReply::Permission {
                             request_id,
                             decision,
+                        })
+                        .await;
+                }
+                Effect::Copy { text, what } => {
+                    let n = text.chars().count();
+                    match desktop::copy(&text) {
+                        Ok(how) => app.push_notice(format!("copied {what} ({n} characters){how}")),
+                        Err(e) => app.push_notice(format!("couldn't copy {what}: {e}")),
+                    }
+                }
+                Effect::OpenUrl(url) => {
+                    if let Err(e) = desktop::open_url(&url) {
+                        app.push_notice(format!("couldn't open {url}: {e}"));
+                    }
+                }
+                Effect::Answer {
+                    request_id,
+                    answers,
+                } => {
+                    let _ = replies
+                        .send(FrontendReply::Answers {
+                            request_id,
+                            answers,
                         })
                         .await;
                 }

@@ -1,5 +1,6 @@
 #[allow(clippy::module_inception)]
 mod agent;
+pub mod ask;
 pub mod decide;
 pub mod events;
 pub mod subagent;

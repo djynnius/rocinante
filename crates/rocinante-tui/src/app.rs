@@ -6,14 +6,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
 use uuid::Uuid;
 
 use rocinante_core::agent::events::{
-    Addr, AgentEvent, CrewEvent, MemberStatus, PermissionDecision, SLOT_WAIT_TAG, ScrutinyKind,
+    Addr, AgentEvent, AskedQuestion, CrewEvent, MemberStatus, PermissionDecision, QuestionAnswer,
+    SLOT_WAIT_TAG, ScrutinyKind,
 };
 use rocinante_core::config::{AnswerScrutiny, Mode, ScrutinyShow};
 use rocinante_core::interval;
@@ -628,6 +631,80 @@ pub enum Msg {
     Tick,
 }
 
+/// Where the transcript was last drawn, for the mouse.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct TranscriptView {
+    pub area: Rect,
+    /// The transcript line shown on the area's first row.
+    pub first: usize,
+    /// Lines shown.
+    pub shown: usize,
+    /// The width the lines were wrapped to.
+    pub width: usize,
+}
+
+/// Text selected with the mouse: from `anchor` (where the drag began) to
+/// `head`, each a transcript line and a display column; the head's column
+/// is not included.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Selection {
+    pub anchor: (usize, usize),
+    pub head: (usize, usize),
+}
+
+impl Selection {
+    /// Start and end, in reading order.
+    pub fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+/// Clarifying questions on screen (`ask_user`), one at a time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuestionCard {
+    pub request_id: Uuid,
+    pub questions: Vec<AskedQuestion>,
+    /// The question on screen.
+    pub at: usize,
+    /// The highlighted row: an option, or `options.len()` for the user's
+    /// own answer.
+    pub selected: usize,
+    /// The user's own answer, as typed so far.
+    pub draft: String,
+    /// Answers to the questions before `at`.
+    pub answers: Vec<QuestionAnswer>,
+}
+
+impl QuestionCard {
+    pub fn new(request_id: Uuid, questions: Vec<AskedQuestion>) -> Self {
+        Self {
+            request_id,
+            questions,
+            at: 0,
+            selected: 0,
+            draft: String::new(),
+            answers: Vec::new(),
+        }
+    }
+
+    pub fn current(&self) -> &AskedQuestion {
+        &self.questions[self.at]
+    }
+
+    /// The row index of "write your own answer".
+    pub fn own_row(&self) -> usize {
+        self.current().options.len()
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Effect {
     Submit(String),
@@ -694,6 +771,19 @@ pub enum Effect {
         request_id: Uuid,
         decision: PermissionDecision,
     },
+    /// Put text on the clipboard; `what` names it for the notice ("the
+    /// selection", "this response").
+    Copy {
+        text: String,
+        what: &'static str,
+    },
+    /// Ctrl+click on a link: open it in the browser.
+    OpenUrl(String),
+    /// The answers to a question card, one per question.
+    Answer {
+        request_id: Uuid,
+        answers: Vec<QuestionAnswer>,
+    },
     CancelTurn,
     Quit,
 }
@@ -739,13 +829,90 @@ impl Input {
         self.chars = text.chars().collect();
         self.cursor = self.chars.len();
     }
+
+    /// The line (between newlines) holding position `p`: its first char and
+    /// its end (the newline's index, or the text's length).
+    fn line_of(&self, p: usize) -> (usize, usize) {
+        let start = self.chars[..p]
+            .iter()
+            .rposition(|c| *c == '\n')
+            .map_or(0, |i| i + 1);
+        let end = self.chars[p..]
+            .iter()
+            .position(|c| *c == '\n')
+            .map_or(self.chars.len(), |i| p + i);
+        (start, end)
+    }
+
+    /// The cursor one row up in a box `width` columns wide, in the same
+    /// column where the row is that long; None on the first row.
+    fn row_up(&self, width: usize) -> Option<usize> {
+        let width = width.max(1);
+        let (start, _) = self.line_of(self.cursor);
+        let (row, col) = ((self.cursor - start) / width, (self.cursor - start) % width);
+        if row > 0 {
+            return Some(start + (row - 1) * width + col);
+        }
+        if start == 0 {
+            return None;
+        }
+        // The row holding the line's end: with the cursor there, a line that
+        // fills its rows exactly gets one more, for the cursor.
+        let (above, end) = self.line_of(start - 1);
+        let last = (end - above) / width;
+        Some((above + last * width + col).min(end))
+    }
+
+    /// The cursor one row down; None on the last row.
+    fn row_down(&self, width: usize) -> Option<usize> {
+        let width = width.max(1);
+        let (start, end) = self.line_of(self.cursor);
+        let (row, col) = ((self.cursor - start) / width, (self.cursor - start) % width);
+        if row < (end - start) / width {
+            return Some((start + (row + 1) * width + col).min(end));
+        }
+        if end == self.chars.len() {
+            return None;
+        }
+        let (below, below_end) = self.line_of(end + 1);
+        Some((below + col).min(below_end))
+    }
+
+    /// `text`, with the cursor at the end of its first row: Up keeps
+    /// walking back through history from there.
+    fn set_on_first_row(&mut self, text: &str, width: usize) {
+        self.set(text);
+        let (_, end) = self.line_of(0);
+        self.cursor = end.min(width.max(1) - 1);
+    }
 }
 
-/// Rows an input of `len` chars occupies when character-wrapped to `width`
-/// columns, counting the `▌` cursor glyph; clamped to 1..=[`MAX_INPUT_ROWS`].
-pub fn input_rows(len: usize, width: usize) -> usize {
+/// The input as the box shows it: rows `width` columns wide, broken at
+/// newlines too, with the `▌` cursor glyph in place. Also the cursor's row.
+pub fn input_layout(chars: &[char], cursor: usize, width: usize) -> (Vec<String>, usize) {
     let width = width.max(1);
-    (len + 1).div_ceil(width).clamp(1, MAX_INPUT_ROWS)
+    let cursor = cursor.min(chars.len());
+    let (mut rows, mut cursor_row, mut start) = (Vec::new(), 0, 0);
+    loop {
+        let end = chars[start..]
+            .iter()
+            .position(|c| *c == '\n')
+            .map_or(chars.len(), |i| start + i);
+        let mut line = chars[start..end].to_vec();
+        if (start..=end).contains(&cursor) {
+            line.insert(cursor - start, '▌');
+            cursor_row = rows.len() + (cursor - start) / width;
+        }
+        if line.is_empty() {
+            rows.push(String::new());
+        }
+        rows.extend(line.chunks(width).map(|c| c.iter().collect::<String>()));
+        if end == chars.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    (rows, cursor_row)
 }
 
 pub struct App {
@@ -755,6 +922,14 @@ pub struct App {
     /// Whether the last cell is an assistant cell still receiving deltas.
     live_text: bool,
     pub input: Input,
+    /// The input box's text width when last drawn (0: not drawn yet).
+    pub input_width: std::cell::Cell<usize>,
+    /// Where the view last drew the transcript.
+    pub transcript_view: std::cell::Cell<TranscriptView>,
+    /// Text selected in the transcript with the mouse; right-click copies.
+    pub selection: Option<Selection>,
+    /// The left button is down on the transcript: a drag selects.
+    selecting: bool,
     pub running: bool,
     pub spinner: usize,
     pub prompt_tokens: u64,
@@ -764,6 +939,9 @@ pub struct App {
     pub permissions: VecDeque<PermissionPrompt>,
     /// Scroll offset (detail lines from the top) inside the permission modal.
     pub permission_scroll: usize,
+    /// Clarifying questions waiting for answers; the front one is on screen
+    /// and captures the keyboard.
+    pub question_cards: VecDeque<QuestionCard>,
     /// `/model` picker overlay, when open; captures the keyboard.
     pub model_picker: Option<ModelPicker>,
     /// `/ram` slider overlay, when open; captures the keyboard.
@@ -869,8 +1047,13 @@ impl App {
             scroll: 0,
             permissions: VecDeque::new(),
             permission_scroll: 0,
+            question_cards: VecDeque::new(),
             model_picker: None,
             ram_slider: None,
+            input_width: std::cell::Cell::new(0),
+            transcript_view: std::cell::Cell::new(TranscriptView::default()),
+            selection: None,
+            selecting: false,
             history: Vec::new(),
             history_pos: None,
             history_draft: String::new(),
@@ -934,6 +1117,124 @@ impl App {
     }
 
     /// Open the `/model` overlay; preselects the current model when listed.
+    /// `/turbo [on|off]` (bare toggles) and `/mode normal|auto|plan|turbo`:
+    /// None for any other text.
+    fn mode_command(&mut self, text: &str) -> Option<Vec<Effect>> {
+        let (cmd, arg) = text
+            .split_once(char::is_whitespace)
+            .map_or((text, ""), |(c, a)| (c, a.trim()));
+        let mode = match (cmd, arg) {
+            ("/turbo", "") if self.mode == Mode::Turbo => Mode::Normal,
+            ("/turbo", "" | "on") | ("/mode", "turbo") => Mode::Turbo,
+            ("/turbo", "off") | ("/mode", "normal") => Mode::Normal,
+            ("/mode", "auto") => Mode::Auto,
+            ("/mode", "plan") => Mode::Plan,
+            ("/mode", "") => {
+                self.push_notice(format!(
+                    "mode: {}",
+                    format!("{:?}", self.mode).to_lowercase()
+                ));
+                return Some(vec![]);
+            }
+            ("/turbo" | "/mode", other) => {
+                self.push_notice(format!(
+                    "unknown mode `{other}` (normal | auto | plan | turbo)"
+                ));
+                return Some(vec![]);
+            }
+            _ => return None,
+        };
+        self.mode = mode;
+        self.dirty = true;
+        Some(vec![Effect::SetMode(mode)])
+    }
+
+    /// Keys on a question card: ↑↓ choose, Enter (or a number) answers,
+    /// typing writes an answer of your own, ← goes back a question, Esc
+    /// skips this one.
+    fn on_question_key(&mut self, k: KeyEvent) -> Vec<Effect> {
+        let Some(card) = self.question_cards.front_mut() else {
+            return vec![];
+        };
+        let own = card.own_row();
+        let typing = card.selected == own;
+        self.dirty = true;
+        let answer = match k.code {
+            KeyCode::Up => {
+                card.selected = card.selected.saturating_sub(1);
+                return vec![];
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                card.selected = (card.selected + 1).min(own);
+                return vec![];
+            }
+            KeyCode::Left | KeyCode::BackTab
+                if card.at > 0 && (!typing || card.draft.is_empty()) =>
+            {
+                card.at -= 1;
+                card.answers.truncate(card.at);
+                card.selected = 0;
+                card.draft.clear();
+                return vec![];
+            }
+            KeyCode::Esc => QuestionAnswer::Skipped,
+            KeyCode::Enter if typing => {
+                let text = card.draft.trim();
+                if text.is_empty() {
+                    return vec![];
+                }
+                QuestionAnswer::Wrote(text.to_string())
+            }
+            KeyCode::Enter => QuestionAnswer::Picked(card.selected),
+            KeyCode::Backspace => {
+                if typing {
+                    card.draft.pop();
+                }
+                return vec![];
+            }
+            KeyCode::Char(c) if typing => {
+                card.draft.push(c);
+                return vec![];
+            }
+            KeyCode::Char(c)
+                if c.to_digit(10)
+                    .is_some_and(|d| (1..=own as u32).contains(&d)) =>
+            {
+                QuestionAnswer::Picked(c.to_digit(10).unwrap() as usize - 1)
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                // Typing anywhere starts an answer of your own.
+                card.selected = own;
+                card.draft.push(c);
+                return vec![];
+            }
+            _ => return vec![],
+        };
+        card.answers.push(answer);
+        card.at += 1;
+        card.selected = 0;
+        card.draft.clear();
+        if card.at < card.questions.len() {
+            return vec![];
+        }
+        let card = self.question_cards.pop_front().unwrap();
+        for (q, a) in card.questions.iter().zip(&card.answers) {
+            let said = match a {
+                QuestionAnswer::Picked(i) if *i == 0 && q.recommended => {
+                    format!("{} (recommended)", q.options[0])
+                }
+                QuestionAnswer::Picked(i) => q.options[*i].clone(),
+                QuestionAnswer::Wrote(t) => format!("“{t}”"),
+                QuestionAnswer::Skipped => "skipped".into(),
+            };
+            self.push_notice(format!("? {} → {said}", q.question));
+        }
+        vec![Effect::Answer {
+            request_id: card.request_id,
+            answers: card.answers,
+        }]
+    }
+
     pub fn open_model_picker(
         &mut self,
         entries: Vec<rocinante_core::provider_factory::ModelEntry>,
@@ -1018,7 +1319,19 @@ impl App {
     pub fn input_box_height(&self, box_width: u16) -> u16 {
         // Inner text width: 2 border columns + 2 padding columns.
         let inner = box_width.saturating_sub(4).max(1) as usize;
-        (input_rows(self.input.chars.len(), inner) as u16 + 2).max(INPUT_HEIGHT)
+        let rows = input_layout(&self.input.chars, self.input.cursor, inner)
+            .0
+            .len();
+        (rows.clamp(1, MAX_INPUT_ROWS) as u16 + 2).max(INPUT_HEIGHT)
+    }
+
+    /// The input box's text width, as last drawn (the start screen's box is
+    /// narrower than a session's).
+    fn input_text_width(&self) -> usize {
+        match self.input_width.get() {
+            0 => self.transcript_width().saturating_sub(4).max(1),
+            w => w,
+        }
     }
 
     /// Resumed sessions skip the landing and open into the transcript.
@@ -1139,6 +1452,15 @@ impl App {
             Msg::Mouse(m) => self.on_mouse(m),
             Msg::Paste(text) => {
                 // Paste lands in the chat box, unless an overlay owns the keys.
+                if self.permissions.front().is_none()
+                    && let Some(card) = self.question_cards.front_mut()
+                {
+                    // Into the card's own answer, on one line.
+                    card.selected = card.own_row();
+                    card.draft.push_str(&text.replace(['\r', '\n'], " "));
+                    self.dirty = true;
+                    return vec![];
+                }
                 if self.context_open
                     || self.model_picker.is_some()
                     || self.ram_slider.is_some()
@@ -1147,7 +1469,9 @@ impl App {
                     return vec![];
                 }
                 self.interacted = true;
-                self.input.insert_str(&text);
+                // Terminals paste line breaks as CR (or CRLF): newlines here.
+                self.input
+                    .insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 self.refresh_file_completer();
                 self.dirty = true;
                 vec![]
@@ -1864,6 +2188,19 @@ impl App {
                     detail,
                 });
             }
+            AgentEvent::QuestionsAsked {
+                request_id,
+                questions,
+            } => {
+                // `ask_user` never sends an empty list.
+                if !questions.is_empty() {
+                    self.question_cards
+                        .push_back(QuestionCard::new(request_id, questions));
+                }
+            }
+            AgentEvent::QuestionsWithdrawn { request_id } => {
+                self.question_cards.retain(|c| c.request_id != request_id);
+            }
             AgentEvent::PermissionWithdrawn { request_id } => {
                 // Switched to auto while the question was open: it went ahead.
                 if let Some(at) = self
@@ -2256,6 +2593,9 @@ impl App {
             self.dirty = true;
             return vec![];
         }
+        if !self.question_cards.is_empty() {
+            return self.on_question_key(k);
+        }
         // A pending "run the next queued question?" prompt captures y/n/Esc.
         if self.pending_queue_confirm.is_some() {
             match k.code {
@@ -2588,6 +2928,9 @@ impl App {
                 if text == "/trust" {
                     return vec![Effect::Trust];
                 }
+                if let Some(effects) = self.mode_command(&text) {
+                    return effects;
+                }
                 if text == "/context" {
                     return vec![Effect::OpenContextDashboard];
                 }
@@ -2711,6 +3054,12 @@ impl App {
                 vec![]
             }
             KeyCode::Up => {
+                // Up a row in the box; from the first row, back in history.
+                if let Some(to) = self.input.row_up(self.input_text_width()) {
+                    self.input.cursor = to;
+                    self.dirty = true;
+                    return vec![];
+                }
                 if self.history.is_empty() {
                     return vec![];
                 }
@@ -2723,12 +3072,19 @@ impl App {
                 };
                 self.history_pos = Some(pos);
                 let recalled = self.history[pos].clone();
-                self.input.set(&recalled);
+                let width = self.input_text_width();
+                self.input.set_on_first_row(&recalled, width);
                 self.scroll = 0;
                 self.dirty = true;
                 vec![]
             }
             KeyCode::Down => {
+                // Down a row in the box; from the last row, on in history.
+                if let Some(to) = self.input.row_down(self.input_text_width()) {
+                    self.input.cursor = to;
+                    self.dirty = true;
+                    return vec![];
+                }
                 let Some(i) = self.history_pos else {
                     return vec![];
                 };
@@ -2746,10 +3102,11 @@ impl App {
                 vec![]
             }
             KeyCode::BackTab => {
+                // Turbo is never cycled into, only left.
                 self.mode = match self.mode {
                     Mode::Normal => Mode::Auto,
                     Mode::Auto => Mode::Plan,
-                    Mode::Plan => Mode::Normal,
+                    Mode::Plan | Mode::Turbo => Mode::Normal,
                 };
                 self.dirty = true;
                 vec![Effect::SetMode(self.mode)]
@@ -2987,18 +3344,19 @@ impl App {
     /// transcript, or — over the input box — the prompt history, as the
     /// arrow keys do. Overlays keep the wheel as Up/Down.
     fn on_mouse(&mut self, m: MouseEvent) -> Vec<Effect> {
+        if matches!(
+            m.kind,
+            MouseEventKind::Down(_) | MouseEventKind::Drag(_) | MouseEventKind::Up(_)
+        ) {
+            return self.on_click(m);
+        }
         let up = match m.kind {
             MouseEventKind::ScrollUp => true,
             MouseEventKind::ScrollDown => false,
             _ => return vec![],
         };
         let arrow = if up { KeyCode::Up } else { KeyCode::Down };
-        let overlay = self.context_open
-            || self.model_picker.is_some()
-            || self.ram_slider.is_some()
-            || !self.permissions.is_empty()
-            || self.file_completer.is_some();
-        if overlay || !self.interacted {
+        if self.overlay_open() || !self.interacted {
             return self.on_key(KeyEvent::new(arrow, KeyModifiers::NONE));
         }
         match self.region_at(m.column, m.row) {
@@ -3029,6 +3387,159 @@ impl App {
         }
     }
 
+    /// A popup owns the keys and the mouse.
+    fn overlay_open(&self) -> bool {
+        self.context_open
+            || self.model_picker.is_some()
+            || self.ram_slider.is_some()
+            || !self.permissions.is_empty()
+            || !self.question_cards.is_empty()
+            || self.file_completer.is_some()
+    }
+
+    /// The transcript line and display column under (`col`, `row`), as last
+    /// drawn; None off the transcript or past its last line.
+    fn transcript_point(&self, col: u16, row: u16) -> Option<(usize, usize)> {
+        let v = self.transcript_view.get();
+        let a = v.area;
+        let inside = col >= a.x && col < a.x + a.width && row >= a.y && row < a.y + a.height;
+        let i = usize::from(row.checked_sub(a.y)?);
+        (inside && i < v.shown).then(|| (v.first + i, usize::from(col - a.x)))
+    }
+
+    /// Clicks: a drag on the transcript selects text, right-click copies
+    /// the selection (or, with none, the message under the pointer), and
+    /// Ctrl+click opens the link under it.
+    fn on_click(&mut self, m: MouseEvent) -> Vec<Effect> {
+        if self.overlay_open() || !self.interacted {
+            return vec![];
+        }
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.dirty = true;
+                self.selection = None;
+                let Some(at) = self.transcript_point(m.column, m.row) else {
+                    return vec![];
+                };
+                if m.modifiers.contains(KeyModifiers::CONTROL) {
+                    return self.open_link_at(at);
+                }
+                self.selection = Some(Selection {
+                    anchor: at,
+                    head: at,
+                });
+                self.selecting = true;
+                vec![]
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.selecting => {
+                let v = self.transcript_view.get();
+                let a = v.area;
+                // Past the top or bottom: scroll, and select up to the edge.
+                let head = if m.row < a.y {
+                    self.scroll_by(1);
+                    (v.first.saturating_sub(1), 0)
+                } else if m.row >= a.y + a.height || usize::from(m.row - a.y) >= v.shown {
+                    if self.scroll > 0 {
+                        self.scroll_by(-1);
+                    }
+                    (v.first + v.shown, 0)
+                } else {
+                    let col = m.column.clamp(a.x, a.x + a.width) - a.x;
+                    (v.first + usize::from(m.row - a.y), usize::from(col))
+                };
+                if let Some(sel) = &mut self.selection {
+                    sel.head = head;
+                }
+                self.dirty = true;
+                vec![]
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.selecting => {
+                self.selecting = false;
+                if self.selection.is_some_and(|s| s.is_empty()) {
+                    self.selection = None;
+                }
+                self.dirty = true;
+                vec![]
+            }
+            // macOS can turn Ctrl+click into a right-click: still a link.
+            MouseEventKind::Down(MouseButton::Right)
+                if m.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                match self.transcript_point(m.column, m.row) {
+                    Some(at) => self.open_link_at(at),
+                    None => vec![],
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => self.copy_at(m.column, m.row),
+            _ => vec![],
+        }
+    }
+
+    /// The transcript's lines as plain text, wrapped as last drawn, and the
+    /// message each came from.
+    fn transcript_texts(&self) -> (Vec<String>, Vec<usize>) {
+        let width = match self.transcript_view.get().width {
+            0 => self.transcript_width(),
+            w => w,
+        };
+        let (lines, owners) = transcript_lines_owned(&self.cells, width);
+        (lines.iter().map(line_text).collect(), owners)
+    }
+
+    fn copy_at(&mut self, col: u16, row: u16) -> Vec<Effect> {
+        if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+            let (texts, _) = self.transcript_texts();
+            let text = selected_text(&texts, sel);
+            if !text.trim().is_empty() {
+                return vec![Effect::Copy {
+                    text,
+                    what: "the selection",
+                }];
+            }
+        }
+        let Some((line, _)) = self.transcript_point(col, row) else {
+            return vec![];
+        };
+        let (_, owners) = self.transcript_texts();
+        let text = owners
+            .get(line)
+            .and_then(|&i| self.cells.get(i))
+            .and_then(cell_text);
+        match text {
+            Some(text) => vec![Effect::Copy {
+                text,
+                what: "this message",
+            }],
+            None => {
+                self.push_notice("drag over text to select it, then right-click to copy it");
+                vec![]
+            }
+        }
+    }
+
+    fn open_link_at(&mut self, (line, col): (usize, usize)) -> Vec<Effect> {
+        let (texts, owners) = self.transcript_texts();
+        let width = self.transcript_view.get().width.max(8);
+        let url = link_at(&texts, line, col, width).or_else(|| {
+            let word = word_at(texts.get(line)?, col)?;
+            let raw = owners
+                .get(line)
+                .and_then(|&i| self.cells.get(i))
+                .and_then(cell_text)?;
+            markdown_link(&raw, &word)
+        });
+        match url {
+            Some(url) => {
+                self.push_notice(format!("opening {url}"));
+                vec![Effect::OpenUrl(url)]
+            }
+            None => {
+                self.push_notice("no link there: Ctrl+click a web address or a link");
+                vec![]
+            }
+        }
+    }
+
     /// Which part of the chat view the cell at (`col`, `row`) belongs to;
     /// mirrors the layout `view::view` draws.
     fn region_at(&self, col: u16, row: u16) -> Region {
@@ -3049,6 +3560,7 @@ impl App {
         let bottom = h.saturating_sub(MARGIN_Y); // one past the last row
         let input_top = bottom
             .saturating_sub(STATUS_HEIGHT)
+            .saturating_sub(u16::from(self.mode == Mode::Turbo))
             .saturating_sub(self.input_box_height(main_w));
         if row >= input_top {
             Region::Input
@@ -3067,6 +3579,7 @@ impl App {
         self.viewport
             .1
             .saturating_sub(INPUT_HEIGHT + STATUS_HEIGHT)
+            .saturating_sub(u16::from(self.mode == Mode::Turbo))
             .max(1) as usize
     }
 
@@ -3133,9 +3646,16 @@ const CYAN: Color = Color::Rgb(0x00, 0xB4, 0xD8);
 /// Assistant and Notice cells run through the markdown renderer; every other
 /// cell builds its single-style spans inline (bar/marker + body).
 pub fn transcript_lines(cells: &[Cell], width: usize) -> Vec<Line<'static>> {
+    transcript_lines_owned(cells, width).0
+}
+
+/// [`transcript_lines`], and the index of the cell each line came from.
+pub fn transcript_lines_owned(cells: &[Cell], width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
     let width = width.max(8);
     let mut out: Vec<Line<'static>> = Vec::new();
-    for cell in cells {
+    let mut owners: Vec<usize> = Vec::new();
+    for (index, cell) in cells.iter().enumerate() {
+        owners.resize(out.len(), index.saturating_sub(1));
         match cell {
             Cell::User(text) => {
                 let bar = Style::new().fg(CYAN);
@@ -3233,7 +3753,191 @@ pub fn transcript_lines(cells: &[Cell], width: usize) -> Vec<Line<'static>> {
     while out.last().is_some_and(is_blank_line) {
         out.pop();
     }
+    owners.resize(out.len(), cells.len().saturating_sub(1));
+    (out, owners)
+}
+
+/// A rendered line as plain text.
+pub fn line_text(line: &Line) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// The chars of `line` whose display columns fall in `from..to`.
+fn columns(line: &str, from: usize, to: usize) -> String {
+    let mut col = 0;
+    let mut out = String::new();
+    for c in line.chars() {
+        if col >= to {
+            break;
+        }
+        if col >= from {
+            out.push(c);
+        }
+        col += c.width().unwrap_or(0);
+    }
     out
+}
+
+/// The text a selection covers, one transcript line per line, trailing
+/// spaces trimmed.
+pub fn selected_text(texts: &[String], sel: Selection) -> String {
+    let ((l0, c0), (l1, c1)) = sel.ordered();
+    let mut out: Vec<String> = Vec::new();
+    for (l, text) in texts.iter().enumerate().take(l1 + 1).skip(l0) {
+        let from = if l == l0 { c0 } else { 0 };
+        let to = if l == l1 { c1 } else { usize::MAX };
+        out.push(columns(text, from, to).trim_end().to_string());
+    }
+    out.join("\n")
+}
+
+/// A message's own text, for copying it whole.
+fn cell_text(cell: &Cell) -> Option<String> {
+    match cell {
+        Cell::User(t)
+        | Cell::Assistant(t)
+        | Cell::Thinking(t)
+        | Cell::Draft(t)
+        | Cell::Findings(t)
+        | Cell::Notice(t)
+        | Cell::Error(t) => Some(t.clone()).filter(|t| !t.trim().is_empty()),
+        _ => None,
+    }
+}
+
+/// The char range of the run of non-space chars at display column `col`.
+fn token_at(line: &str, col: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut at = None;
+    let mut c = 0;
+    for (i, ch) in chars.iter().enumerate() {
+        let w = ch.width().unwrap_or(0).max(1);
+        if col >= c && col < c + w {
+            at = Some(i);
+            break;
+        }
+        c += w;
+    }
+    let at = at.filter(|&i| !chars[i].is_whitespace())?;
+    let start = chars[..at]
+        .iter()
+        .rposition(|c| c.is_whitespace())
+        .map_or(0, |i| i + 1);
+    let end = chars[at..]
+        .iter()
+        .position(|c| c.is_whitespace())
+        .map_or(chars.len(), |i| at + i);
+    Some((start, end))
+}
+
+/// The word at display column `col`, without punctuation around it.
+fn word_at(line: &str, col: usize) -> Option<String> {
+    let (a, b) = token_at(line, col)?;
+    let word: String = line.chars().skip(a).take(b - a).collect();
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    (!word.is_empty()).then(|| word.to_string())
+}
+
+/// Whether a line ran up to the wrap width: a word on its edge may go on
+/// on the next line.
+fn runs_to_edge(line: &str, width: usize) -> bool {
+    let used: usize = line
+        .trim_end()
+        .chars()
+        .map(|c| c.width().unwrap_or(0))
+        .sum();
+    used + 2 >= width
+}
+
+/// The web address at display column `col` of transcript line `line`,
+/// joined back together when it wrapped across lines.
+pub fn link_at(texts: &[String], line: usize, col: usize, width: usize) -> Option<String> {
+    let text = texts.get(line)?;
+    let (a, b) = token_at(text, col)?;
+    let chars = |t: &str, a: usize, b: usize| -> String { t.chars().skip(a).take(b - a).collect() };
+    let mut joined = chars(text, a, b);
+    // Back: this token opens its line, and the line above ended on its edge.
+    let mut l = line;
+    let mut first = a;
+    while l > 0 && first == text_indent(&texts[l]) && runs_to_edge(&texts[l - 1], width) {
+        let above: Vec<char> = texts[l - 1].trim_end().chars().collect();
+        let n = above.len();
+        let start = above
+            .iter()
+            .rposition(|c| c.is_whitespace())
+            .map_or(0, |i| i + 1);
+        let above: String = above.into_iter().collect();
+        joined = format!("{}{joined}", chars(&above, start, n));
+        l -= 1;
+        first = start;
+        if line - l > 8 {
+            break;
+        }
+    }
+    // On: this token ends its line on the edge, and the next line goes on.
+    let mut l = line;
+    let mut end = b;
+    while texts[l].trim_end().chars().count() == end
+        && runs_to_edge(&texts[l], width)
+        && l + 1 < texts.len()
+    {
+        let below = &texts[l + 1];
+        let start = text_indent(below);
+        let stop = below
+            .chars()
+            .skip(start)
+            .position(char::is_whitespace)
+            .map_or(below.chars().count(), |i| start + i);
+        if stop == start {
+            break;
+        }
+        joined.push_str(&chars(below, start, stop));
+        l += 1;
+        end = stop;
+        if l - line > 8 {
+            break;
+        }
+    }
+    let at = joined.find("https://").or_else(|| joined.find("http://"))?;
+    let url = trim_url(&joined[at..]);
+    crate::desktop::is_web_address(url).then(|| url.to_string())
+}
+
+/// Chars of leading space on a line.
+fn text_indent(line: &str) -> usize {
+    line.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+/// A web address without the punctuation prose puts after it.
+fn trim_url(url: &str) -> &str {
+    let mut url = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"', '`', '>', '*']);
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        while url.ends_with(close) && url.matches(open).count() < url.matches(close).count() {
+            url = &url[..url.len() - 1];
+            url = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        }
+    }
+    url
+}
+
+/// The target of the markdown link `[label](url)` in `raw` whose label has
+/// `word` (the label is what the transcript shows).
+fn markdown_link(raw: &str, word: &str) -> Option<String> {
+    let word = word.to_lowercase();
+    let mut rest = raw;
+    while let Some(at) = rest.find("](") {
+        let label_start = rest[..at].rfind('[').map_or(0, |i| i + 1);
+        let label = &rest[label_start..at];
+        let after = &rest[at + 2..];
+        let Some(close) = after.find(')') else { break };
+        let url = after[..close].trim();
+        let url = url.split_whitespace().next().unwrap_or("");
+        if label.to_lowercase().contains(&word) && crate::desktop::is_web_address(url) {
+            return Some(url.to_string());
+        }
+        rest = &after[close..];
+    }
+    None
 }
 
 /// Whether a line typed after "where are your models?" is a folder rather
@@ -3439,12 +4143,86 @@ mod tests {
     }
 
     #[test]
-    fn input_rows_counts_cursor_and_caps() {
-        assert_eq!(input_rows(0, 10), 1); // empty: just the cursor glyph
-        assert_eq!(input_rows(9, 10), 1); // 9 chars + cursor fill one row
-        assert_eq!(input_rows(10, 10), 2); // cursor wraps onto a second row
-        assert_eq!(input_rows(500, 10), MAX_INPUT_ROWS);
-        assert_eq!(input_rows(5, 0), 6); // degenerate width clamps to 1 col
+    fn input_layout_counts_the_cursor_and_breaks_at_newlines() {
+        let rows = |t: &str, cursor: usize, w: usize| {
+            let chars: Vec<char> = t.chars().collect();
+            input_layout(&chars, cursor, w)
+        };
+        assert_eq!(rows("", 0, 10), (vec!["▌".to_string()], 0)); // just the cursor
+        assert_eq!(rows("abcdefghi", 9, 10).0.len(), 1); // 9 chars + cursor
+        assert_eq!(rows("abcdefghij", 10, 10).0, ["abcdefghij", "▌"]); // the cursor wraps
+        assert_eq!(
+            rows("ab\n\ncd", 6, 10),
+            (vec!["ab".into(), "".into(), "cd▌".into()], 2)
+        );
+        assert_eq!(
+            rows("abcdef\ngh", 1, 4),
+            (vec!["a▌bc".into(), "def".into(), "gh".into()], 0)
+        );
+        assert_eq!(rows("abcde", 5, 0).0.len(), 6); // degenerate width clamps to 1 col
+    }
+
+    /// Up and Down move a row within the box (wrapped rows and newlines
+    /// alike), keeping the column; only from the first row does Up go back
+    /// in history, and only from the last row does Down go forward.
+    #[test]
+    fn up_and_down_walk_the_box_rows_before_history() {
+        let mut a = app();
+        a.input_width.set(4);
+        a.history = vec!["one".into(), "older\nentry".into()];
+        a.input.set("abcdefgh\nij"); // rows: abcd | efgh | (cursor) | ij
+        a.input.cursor = 10; // after "i"
+        a.update(key(KeyCode::Up));
+        assert_eq!(
+            a.input.cursor, 8,
+            "the line above's end, on the row it gets"
+        );
+        assert_eq!(
+            input_layout(&a.input.chars, a.input.cursor, 4).0,
+            ["abcd", "efgh", "▌", "ij"]
+        );
+        a.update(key(KeyCode::Up));
+        assert_eq!(a.input.cursor, 4, "same column one row up");
+        a.update(key(KeyCode::Up));
+        assert_eq!(a.input.cursor, 0);
+        a.update(key(KeyCode::Down));
+        a.update(key(KeyCode::Down));
+        assert_eq!(a.input.cursor, 8);
+        a.update(key(KeyCode::Down));
+        assert_eq!(a.input.cursor, 9, "into the next line, same column");
+        a.input.cursor = 10;
+        a.update(key(KeyCode::Down));
+        assert_eq!(
+            a.input.text(),
+            "abcdefgh\nij",
+            "the last row, no history after: nothing happens"
+        );
+        a.input.set("abcdefghi\njk"); // rows: abcd | efgh | i | jk
+        a.input.cursor = 11; // after "j"
+        a.update(key(KeyCode::Up));
+        assert_eq!(a.input.cursor, 9, "clamped to the shorter row's end");
+        a.update(key(KeyCode::Up));
+        assert_eq!(a.input.cursor, 5);
+        a.input.set("abcdefgh\nij");
+        a.input.cursor = 2;
+        a.update(key(KeyCode::Up));
+        assert_eq!(
+            a.input.text(),
+            "older\nentry",
+            "the first row: back in history"
+        );
+        assert_eq!(a.input.cursor, 3, "on its first row");
+        a.update(key(KeyCode::Up));
+        assert_eq!(a.input.text(), "one", "so Up keeps going back");
+        a.update(key(KeyCode::Down));
+        assert_eq!(a.input.text(), "older\nentry");
+        assert_eq!(a.input.cursor, 11, "at its end: on its last row");
+        a.update(key(KeyCode::Down));
+        assert_eq!(
+            a.input.text(),
+            "abcdefgh\nij",
+            "past the newest: the draft is back"
+        );
     }
 
     #[test]
@@ -3959,6 +4737,314 @@ mod tests {
         assert_eq!(a.permissions.front().map(|p| p.request_id), Some(id2));
     }
 
+    /// Draw `a` on a test screen (recording where the transcript went), and
+    /// the screen's rows as text.
+    fn drawn(a: &App) -> Vec<String> {
+        let (w, h) = a.viewport;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::view::view(a, f)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
+            .collect()
+    }
+
+    /// The screen cell where `needle` starts.
+    fn find(screen: &[String], needle: &str) -> (u16, u16) {
+        for (y, row) in screen.iter().enumerate() {
+            if let Some(at) = row.find(needle) {
+                let x = row[..at].chars().count();
+                return (x as u16, y as u16);
+            }
+        }
+        panic!("{needle:?} not on screen:\n{}", screen.join("\n"));
+    }
+
+    fn mouse(kind: MouseEventKind, (x, y): (u16, u16), modifiers: KeyModifiers) -> Msg {
+        Msg::Mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers,
+        })
+    }
+
+    /// Drag over text to select it; right-click copies just that. With
+    /// nothing selected, right-click copies the whole message.
+    #[test]
+    fn drag_selects_and_right_click_copies() {
+        let mut a = app();
+        a.interacted = true;
+        a.cells.push(Cell::User("hello there".into()));
+        a.cells.push(Cell::Assistant(
+            "The quick brown fox\n\njumps over the dog".into(),
+        ));
+        let screen = drawn(&a);
+        let (x, y) = find(&screen, "quick");
+        let none = KeyModifiers::NONE;
+        a.update(mouse(MouseEventKind::Down(MouseButton::Left), (x, y), none));
+        let (x2, y2) = find(&screen, "the dog");
+        a.update(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            (x2 + 3, y2),
+            none,
+        ));
+        a.update(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            (x2 + 3, y2),
+            none,
+        ));
+        assert!(a.selection.is_some());
+        let screen = drawn(&a);
+        let effects = a.update(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            (x, y),
+            none,
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::Copy {
+                text: "quick brown fox\n\njumps over the".into(),
+                what: "the selection",
+            }]
+        );
+        // A plain click clears it; then right-click takes the message.
+        a.update(mouse(MouseEventKind::Down(MouseButton::Left), (x, y), none));
+        a.update(mouse(MouseEventKind::Up(MouseButton::Left), (x, y), none));
+        assert_eq!(a.selection, None, "a click without a drag selects nothing");
+        let effects = a.update(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            find(&screen, "jumps"),
+            none,
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::Copy {
+                text: "The quick brown fox\n\njumps over the dog".into(),
+                what: "this message",
+            }]
+        );
+    }
+
+    /// Ctrl+click opens a web address, one that wrapped across lines, or a
+    /// markdown link by its label.
+    #[test]
+    fn ctrl_click_opens_the_link_under_the_pointer() {
+        let mut a = App::new("m".into(), Mode::Normal, (50, 24), vec![]);
+        a.interacted = true;
+        let long = "https://example.com/a/very/long/path/that/wraps/across/lines?q=1";
+        a.cells.push(Cell::Assistant(format!(
+            "See https://example.com/docs. Or {long}, or [the guide](https://example.org/guide)."
+        )));
+        let screen = drawn(&a);
+        let ctrl = KeyModifiers::CONTROL;
+        let (x, y) = find(&screen, "example.com/docs");
+        let effects = a.update(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            (x + 3, y),
+            ctrl,
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::OpenUrl("https://example.com/docs".into())]
+        );
+        let (x, y) = find(&screen, "lines?q=1");
+        let effects = a.update(mouse(MouseEventKind::Down(MouseButton::Left), (x, y), ctrl));
+        assert_eq!(
+            effects,
+            vec![Effect::OpenUrl(long.into())],
+            "{}",
+            screen.join("\n")
+        );
+        let effects = a.update(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            find(&screen, "guide"),
+            ctrl,
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::OpenUrl("https://example.org/guide".into())]
+        );
+        let effects = a.update(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            find(&screen, "guide"),
+            ctrl,
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::OpenUrl("https://example.org/guide".into())],
+            "Ctrl+click that arrives as a right-click"
+        );
+        let effects = a.update(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            find(&screen, "See"),
+            ctrl,
+        ));
+        assert_eq!(effects, vec![], "no link there");
+    }
+
+    #[test]
+    fn web_addresses_lose_the_punctuation_around_them() {
+        let t = |s: &str| link_at(&[s.to_string()], 0, 6, 80);
+        assert_eq!(t("go to https://a.io/x."), Some("https://a.io/x".into()));
+        assert_eq!(t("(see https://a.io/x)"), Some("https://a.io/x".into()));
+        assert_eq!(
+            t("wiki: https://w.org/A_(b))."),
+            Some("https://w.org/A_(b)".into()),
+            "balanced parentheses stay"
+        );
+        assert_eq!(t("no link here at all"), None);
+        assert_eq!(t("go to file:///etc/passwd"), None);
+    }
+
+    fn asked(question: &str, options: &[&str], recommended: bool) -> AskedQuestion {
+        AskedQuestion {
+            question: question.into(),
+            options: options.iter().map(|o| o.to_string()).collect(),
+            recommended,
+            note: recommended.then(|| "fred's pick: fewer moving parts".into()),
+        }
+    }
+
+    /// The card takes the keys: Enter takes the highlighted option (the
+    /// recommended one first), a number picks, typing writes your own,
+    /// ← goes back, Esc skips; the last answer sends them all.
+    #[test]
+    fn a_question_card_collects_every_kind_of_answer() {
+        let mut a = app();
+        let id = Uuid::new_v4();
+        a.update(agent(AgentEvent::QuestionsAsked {
+            request_id: id,
+            questions: vec![
+                asked("DB?", &["SQLite", "Postgres"], true),
+                asked("Scope?", &["CLI", "TUI", "both"], true),
+                asked("Name?", &[], false),
+                asked("Tests?", &["unit", "e2e"], true),
+            ],
+        }));
+        assert_eq!(a.question_cards.len(), 1);
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            vec![],
+            "DB → the recommended"
+        );
+        // Scope: change your mind about DB first.
+        a.update(key(KeyCode::Left));
+        assert_eq!(a.question_cards[0].at, 0, "← goes back");
+        a.update(key(KeyCode::Down));
+        a.update(key(KeyCode::Enter));
+        assert_eq!(a.question_cards[0].answers, [QuestionAnswer::Picked(1)]);
+        // Scope: typing writes your own answer.
+        type_str(&mut a, "CLIx");
+        a.update(key(KeyCode::Backspace));
+        type_str(&mut a, " only");
+        a.update(key(KeyCode::Enter));
+        // Name: open question; Enter with nothing typed does nothing.
+        assert_eq!(a.question_cards[0].selected, 0);
+        assert_eq!(a.question_cards[0].own_row(), 0);
+        a.update(key(KeyCode::Enter));
+        assert_eq!(a.question_cards[0].at, 2, "nothing typed, nothing sent");
+        a.update(key(KeyCode::Esc));
+        // Tests: a number picks.
+        let effects = a.update(key(KeyCode::Char('2')));
+        assert_eq!(
+            effects,
+            vec![Effect::Answer {
+                request_id: id,
+                answers: vec![
+                    QuestionAnswer::Picked(1),
+                    QuestionAnswer::Wrote("CLI only".into()),
+                    QuestionAnswer::Skipped,
+                    QuestionAnswer::Picked(1),
+                ],
+            }]
+        );
+        assert!(a.question_cards.is_empty());
+        let shown: Vec<String> = a
+            .cells
+            .iter()
+            .filter_map(|c| match c {
+                Cell::Notice(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(shown.contains(&"? DB? → Postgres".to_string()), "{shown:?}");
+        assert!(
+            shown.contains(&"? Scope? → “CLI only”".to_string()),
+            "{shown:?}"
+        );
+        assert!(
+            shown.contains(&"? Name? → skipped".to_string()),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn a_question_card_takes_paste_and_goes_when_withdrawn() {
+        let mut a = app();
+        let id = Uuid::new_v4();
+        a.update(agent(AgentEvent::QuestionsAsked {
+            request_id: id,
+            questions: vec![asked("DB?", &["SQLite", "Postgres"], true)],
+        }));
+        a.update(Msg::Paste("a shared\nfile".into()));
+        assert_eq!(a.question_cards[0].draft, "a shared file");
+        assert!(a.input.text().is_empty(), "not into the chat box");
+        a.update(agent(AgentEvent::QuestionsWithdrawn { request_id: id }));
+        assert!(a.question_cards.is_empty());
+    }
+
+    /// Turbo comes on only on purpose (`/turbo`, `/mode turbo`); Shift+Tab
+    /// leaves it but never cycles into it.
+    #[test]
+    fn turbo_is_entered_by_command_and_left_by_shift_tab() {
+        let mut a = app();
+        for _ in 0..6 {
+            a.update(key(KeyCode::BackTab));
+            assert_ne!(a.mode, Mode::Turbo, "Shift+Tab never lands on turbo");
+        }
+        a.mode = Mode::Normal;
+        type_str(&mut a, "/turbo");
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            vec![Effect::SetMode(Mode::Turbo)]
+        );
+        assert_eq!(a.mode, Mode::Turbo);
+        assert_eq!(
+            a.update(key(KeyCode::BackTab)),
+            vec![Effect::SetMode(Mode::Normal)]
+        );
+
+        type_str(&mut a, "/mode turbo");
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            vec![Effect::SetMode(Mode::Turbo)]
+        );
+        type_str(&mut a, "/turbo"); // bare toggles off again
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            vec![Effect::SetMode(Mode::Normal)]
+        );
+        type_str(&mut a, "/turbo on");
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            vec![Effect::SetMode(Mode::Turbo)]
+        );
+        type_str(&mut a, "/turbo off");
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            vec![Effect::SetMode(Mode::Normal)]
+        );
+        type_str(&mut a, "/mode auto");
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            vec![Effect::SetMode(Mode::Auto)]
+        );
+        type_str(&mut a, "/mode fast");
+        assert_eq!(a.update(key(KeyCode::Enter)), vec![]);
+        assert_eq!(a.mode, Mode::Auto, "an unknown mode changes nothing");
+    }
+
     #[test]
     fn shift_tab_cycles_mode() {
         let mut a = app();
@@ -4108,6 +5194,9 @@ mod tests {
         type_str(&mut a, "cmd: ");
         a.update(Msg::Paste("line1\nline2".into()));
         assert_eq!(a.input.text(), "cmd: line1\nline2");
+        // Terminals send line breaks as CR or CRLF.
+        a.update(Msg::Paste("\rline3\r\nline4".into()));
+        assert_eq!(a.input.text(), "cmd: line1\nline2\nline3\nline4");
         // A multi-line paste does NOT submit on its own.
         assert!(!a.interacted || a.cells.is_empty());
     }

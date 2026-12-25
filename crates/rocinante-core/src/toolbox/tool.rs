@@ -200,7 +200,8 @@ impl Tool for ToolboxTool {
                 }
                 let dir = super::bin_dir();
                 // Normal mode already asked through the permission engine;
-                // auto mode asks here unless `auto_install = "always"`.
+                // auto mode asks here unless `auto_install = "always"`;
+                // turbo doesn't ask.
                 if ctx.mode == Mode::Auto
                     && super::auto_install() == AutoInstall::Ask
                     && !confirm(ctx, &plan.describe(&dir)).await

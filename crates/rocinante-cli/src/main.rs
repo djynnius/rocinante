@@ -24,7 +24,8 @@ struct Cli {
     #[arg(long, global = true)]
     model: Option<String>,
 
-    /// Start in this mode: normal, auto, or plan.
+    /// Start in this mode: normal, auto, plan, or turbo (no permission
+    /// checks at all).
     #[arg(long, global = true)]
     mode: Option<String>,
 
@@ -111,7 +112,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 Some("normal") => Mode::Normal,
                 Some("auto") => Mode::Auto,
                 Some("plan") => Mode::Plan,
-                Some(other) => bail!("unknown mode `{other}` (normal | auto | plan)"),
+                Some("turbo") => Mode::Turbo,
+                Some(other) => bail!("unknown mode `{other}` (normal | auto | plan | turbo)"),
             };
             let session = if cli.r#continue {
                 setup::SessionChoice::Continue

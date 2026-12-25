@@ -150,7 +150,8 @@ fn sanitize_untrusted_project(raw: &str) -> (String, Vec<String>) {
         {
             dropped.push("skills.extra_dirs".into());
         }
-        // defaults.mode could force `auto` (hands-off — only deny blocks).
+        // defaults.mode could force `auto` (hands-off — only deny blocks)
+        // or `turbo` (no checks at all).
         if let Some(defaults) = table.get_mut("defaults").and_then(|v| v.as_table_mut())
             && defaults.remove("mode").is_some()
         {
@@ -1300,6 +1301,22 @@ model = "qwen3:8b"
         inject_env_providers_with(&mut config, &key);
         assert!(config.providers.contains_key("nvidia"));
         assert_eq!(config.missing_key("nemotron"), None);
+    }
+
+    #[test]
+    fn an_untrusted_project_cannot_turn_turbo_on() {
+        let (kept, dropped) =
+            sanitize_untrusted_project("[defaults]\nmode = \"turbo\"\nnum_ctx = 8192\n");
+        assert_eq!(dropped, ["defaults.mode"]);
+        assert!(
+            !kept.contains("turbo") && kept.contains("num_ctx"),
+            "{kept}"
+        );
+        // The user's own config may start in turbo.
+        let config = load_project("").unwrap();
+        assert_eq!(config.defaults.mode, Mode::Normal);
+        let user: Mode = serde_json::from_str("\"turbo\"").unwrap();
+        assert_eq!(user, Mode::Turbo);
     }
 
     #[test]
