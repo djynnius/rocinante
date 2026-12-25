@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.2] — 2026-12-24
+
+A model whose key is missing says so at startup instead of failing at the
+first message.
+
+### Fixed
+- **A remembered model whose built-in provider has no key** (`nemotron` or
+  `nvidia/…` in a terminal without `NVIDIA_API_KEY`) passed for an Ollama
+  tag: Rocinante started on it and failed at the first message. Now the
+  picker opens and says the key is missing; piped or with `rocinante ask`,
+  Rocinante stops at once with that reason. The same holds for Anthropic,
+  OpenAI, Gemini, xAI, TypeSafe and Bedrock models; a built-in provider
+  without its key warns at startup only when an alias of yours is on it.
+- **Aliases on a built-in provider without its key** are no longer listed
+  in `/model`.
+
 ## [1.12.1] — 2026-12-24
 
 `/model` keeps the models you used, NVIDIA's Nemotron has a built-in alias,

@@ -517,49 +517,93 @@ fn inject_env_providers_with(config: &mut Config, env: rocinante_providers::bedr
     ];
     // TypeSafe's hosted decision models (jev): `[decisions] model =
     // "typesafe/jev-latest"`.
-    if !config.providers.contains_key("typesafe") && env("TYPESAFE_API_KEY").is_some() {
-        config.providers.insert(
-            "typesafe".to_string(),
-            P::Systemone {
-                base_url: crate::config::TYPESAFE_URL.into(),
-                api_key_env: Some("TYPESAFE_API_KEY".into()),
-                concurrency: 4,
-            },
-        );
-    }
+    let typesafe = P::Systemone {
+        base_url: crate::config::TYPESAFE_URL.into(),
+        api_key_env: Some("TYPESAFE_API_KEY".into()),
+        concurrency: 4,
+    };
+    let on = env("TYPESAFE_API_KEY").is_some();
+    add_builtin_provider(
+        config,
+        "typesafe",
+        typesafe,
+        on,
+        "`TYPESAFE_API_KEY` is not set",
+    );
     for (name, key_env, provider) in candidates {
-        if !config.providers.contains_key(name) && env(key_env).is_some() {
-            config.providers.insert(name.to_string(), provider);
-        }
+        let on = env(key_env).is_some();
+        add_builtin_provider(
+            config,
+            name,
+            provider,
+            on,
+            &format!("`{key_env}` is not set"),
+        );
     }
     // Bedrock: any AWS credentials switch it on (a Bedrock API key, IAM
     // keys in the environment, or keys in ~/.aws/credentials).
-    if !config.providers.contains_key("bedrock")
-        && bedrock::find_credentials(env, bedrock::DEFAULT_KEY_ENV, None).is_some()
-    {
-        config.providers.insert(
-            "bedrock".to_string(),
-            P::Bedrock {
-                region: None,
-                profile: None,
-                api_key_env: bedrock::DEFAULT_KEY_ENV.into(),
-                base_url: None,
-                concurrency: 4,
-            },
-        );
+    let on = bedrock::find_credentials(env, bedrock::DEFAULT_KEY_ENV, None).is_some();
+    let provider = P::Bedrock {
+        region: None,
+        profile: None,
+        api_key_env: bedrock::DEFAULT_KEY_ENV.into(),
+        base_url: None,
+        concurrency: 4,
+    };
+    let why = no_aws_credentials(bedrock::DEFAULT_KEY_ENV);
+    add_builtin_provider(config, "bedrock", provider, on, &why);
+}
+
+/// Add a built-in provider the config doesn't define: on when its key is
+/// set, else switched off quietly (see [`Config::quiet_keyless`]), so a
+/// model on it names the missing key rather than passing for an Ollama tag.
+fn add_builtin_provider(
+    config: &mut Config,
+    name: &str,
+    provider: ProviderConfig,
+    on: bool,
+    why: &str,
+) {
+    if config.providers.contains_key(name) {
+        return;
     }
+    if on {
+        config.providers.insert(name.to_string(), provider);
+        config.keyless_providers.remove(name);
+        config.quiet_keyless.remove(name);
+    } else if !config.keyless_providers.contains_key(name) {
+        config
+            .keyless_providers
+            .insert(name.to_string(), why.to_string());
+        config.quiet_keyless.insert(name.to_string());
+    }
+}
+
+/// Why Bedrock is off: no AWS credentials anywhere it looks.
+fn no_aws_credentials(api_key_env: &str) -> String {
+    format!(
+        "no AWS credentials were found (`{api_key_env}`, or `AWS_ACCESS_KEY_ID` and \
+         `AWS_SECRET_ACCESS_KEY`, or keys in `~/.aws/credentials`)"
+    )
 }
 
 /// Built-in aliases, kept in the program (not written to the config file)
 /// so a release can move one when its provider retires the model:
-/// `nemotron` while NVIDIA's provider is on (its key is set). A `[models]`
-/// entry of the same name wins.
+/// `nemotron` on NVIDIA's provider. While NVIDIA's key isn't set it is
+/// there too, on the switched-off provider, so a remembered `nemotron` says
+/// the key is missing (it is in no model list). A `[models]` entry of the
+/// same name wins.
 fn inject_builtin_models(config: &mut Config) {
     use crate::first_run::{NVIDIA_ALIAS, NVIDIA_DEFAULT_MODEL, nvidia_provider};
     if config.models.contains_key(NVIDIA_ALIAS) {
         return;
     }
-    if let Some(provider) = nvidia_provider(config) {
+    let off = config
+        .keyless_providers
+        .contains_key("nvidia")
+        .then(|| "nvidia".to_string());
+    if let Some(provider) = nvidia_provider(config).or(off) {
+        config.builtin_models.insert(NVIDIA_ALIAS.to_string());
         config.models.insert(
             NVIDIA_ALIAS.to_string(),
             crate::config::ModelConfig {
@@ -600,16 +644,7 @@ fn drop_keyless_providers(config: &mut Config, env: rocinante_providers::bedrock
             } => {
                 rocinante_providers::bedrock::find_credentials(env, api_key_env, profile.as_deref())
                     .is_none()
-                    .then(|| {
-                        (
-                            name.clone(),
-                            format!(
-                                "no AWS credentials were found (`{api_key_env}`, or \
-                         `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or keys in \
-                         `~/.aws/credentials`)"
-                            ),
-                        )
-                    })
+                    .then(|| (name.clone(), no_aws_credentials(api_key_env)))
             }
         })
         .collect();
@@ -1134,6 +1169,9 @@ model = "qwen3:8b"
             Path::new("/nonexistent/b.toml"),
         )
         .unwrap();
+        // As if the config defined it: no record of the built-in one being
+        // off (the real environment may lack its key).
+        config.keyless_providers.clear();
         config.providers.insert(
             "nvidia".into(),
             ProviderConfig::Openai {
@@ -1183,6 +1221,87 @@ model = "qwen3:8b"
         assert!(config.providers.contains_key("bedrock"));
     }
 
+    /// Windows with no NVIDIA key (any more): a remembered `nemotron` or
+    /// `nvidia/…` names the missing key, rather than passing for an Ollama
+    /// tag and failing at the first message. Only the user's own aliases on
+    /// a built-in provider warn at startup.
+    #[tokio::test]
+    async fn without_nvidia_s_key_its_models_name_the_missing_key() {
+        let mut config = load_from(
+            Path::new("/nonexistent/a.toml"),
+            Path::new("/nonexistent/b.toml"),
+        )
+        .unwrap();
+        // Start from nothing the real environment brought.
+        config.providers.clear();
+        config.providers.insert(
+            "ollama".into(),
+            ProviderConfig::ollama("http://127.0.0.1:1"),
+        );
+        config.keyless_providers.clear();
+        config.quiet_keyless.clear();
+        config.builtin_models.clear();
+        config.models.clear();
+        let nothing = |_: &str| None;
+        inject_env_providers_with(&mut config, &nothing);
+        drop_keyless_providers(&mut config, &nothing);
+        inject_builtin_models(&mut config);
+
+        let why = "`NVIDIA_API_KEY` is not set".to_string();
+        let want = Some(("nvidia".to_string(), why.clone()));
+        assert_eq!(config.missing_key("nemotron"), want);
+        assert_eq!(
+            config.missing_key("nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"),
+            want
+        );
+        assert_eq!(config.missing_key("qwen3:8b"), None);
+        let err = crate::provider_factory::resolve(&config, "nemotron")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("NVIDIA_API_KEY") && err.contains("`nvidia` provider is off"),
+            "{err}"
+        );
+        assert_eq!(
+            config.missing_key("openai/gpt-x").map(|(_, w)| w),
+            Some("`OPENAI_API_KEY` is not set".to_string())
+        );
+        // Nothing of the user's needs a missing key: no warnings.
+        assert_eq!(config.keyless_notices(), Vec::<String>::new());
+
+        // The user's own alias on NVIDIA warns, naming it (not `nemotron`).
+        config.models.insert(
+            "qwen".into(),
+            crate::config::ModelConfig {
+                provider: "nvidia".into(),
+                model: "qwen/qwen4-35b-a3b".into(),
+                num_ctx: None,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+            },
+        );
+        let notices = config.keyless_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with(
+                "`NVIDIA_API_KEY` is not set, so the `nvidia` provider is off (models: `qwen`)"
+            ),
+            "{}",
+            notices[0]
+        );
+        // Neither is offered in /model.
+        let catalog = crate::provider_factory::catalog_with(&config, &[]).await;
+        assert!(catalog.entries.is_empty(), "{:?}", catalog.entries);
+
+        // With the key, NVIDIA is on and nothing is missing.
+        let key = |v: &str| (v == "NVIDIA_API_KEY").then(|| "nvapi-k".to_string());
+        inject_env_providers_with(&mut config, &key);
+        assert!(config.providers.contains_key("nvidia"));
+        assert_eq!(config.missing_key("nemotron"), None);
+    }
+
     #[test]
     fn nvidia_s_provider_brings_the_nemotron_alias() {
         use crate::first_run::{NVIDIA_ALIAS, NVIDIA_BASE_URL, NVIDIA_DEFAULT_MODEL};
@@ -1196,8 +1315,12 @@ model = "qwen3:8b"
             api_key_env: "NVIDIA_API_KEY".into(),
             concurrency: 4,
         };
-        // No NVIDIA provider (its key isn't set): no alias.
-        config.providers.retain(|_, p| !matches!(p, ProviderConfig::Openai { base_url, .. } if base_url.contains("nvidia")));
+        // No NVIDIA provider, on or off: no alias. (Off for a missing key,
+        // the alias stays: see the test below.)
+        config
+            .providers
+            .retain(|_, p| !matches!(p, ProviderConfig::Openai { base_url, .. } if base_url.contains("nvidia")));
+        config.keyless_providers.clear();
         config.models.clear();
         inject_builtin_models(&mut config);
         assert!(config.models.is_empty());

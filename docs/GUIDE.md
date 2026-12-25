@@ -34,6 +34,11 @@ picker: `ANTHROPIC_API_KEY` (`anthropic/…`), `GEMINI_API_KEY` (`gemini/…`),
 `NVIDIA_API_KEY` (NVIDIA's hosted models, `nvidia/<publisher>/<model>`) and
 AWS credentials (`bedrock/…`: a Bedrock API key in
 `AWS_BEARER_TOKEN_BEDROCK`, or IAM keys; see Amazon Bedrock below).
+Without its key, such a provider is off, quietly unless an alias of yours
+is on it. If the model Rocinante remembers is on it (say `nemotron`, in a
+terminal where `NVIDIA_API_KEY` isn't set), the picker opens and says the
+key is missing; piped or with `rocinante ask`, Rocinante stops at once with
+that reason, instead of failing at your first message.
 
 **No Ollama, but an NVIDIA key?** When Ollama isn't running (or has no
 models yet) and `NVIDIA_API_KEY` is set (free at build.nvidia.com), the

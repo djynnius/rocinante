@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,16 @@ pub struct Config {
     /// clear error.
     #[serde(skip)]
     pub keyless_providers: BTreeMap<String, String>,
+    /// Built-in API providers (`nvidia`, `openai`, …) Rocinante would add by
+    /// itself had their key been set. They are in `keyless_providers`, so a
+    /// remembered `nvidia/…` model names the missing key instead of passing
+    /// for an Ollama tag, but they warn at startup only when an alias of
+    /// the user's is on one.
+    #[serde(skip)]
+    pub quiet_keyless: BTreeSet<String>,
+    /// Aliases Rocinante adds by itself (`nemotron`), not the user's.
+    #[serde(skip)]
+    pub builtin_models: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -923,17 +933,23 @@ impl Config {
         Some((provider, why))
     }
 
-    /// One startup warning per provider switched off for a missing key.
+    /// One startup warning per provider switched off for a missing key: a
+    /// built-in one only when an alias of the user's is on it.
     pub fn keyless_notices(&self) -> Vec<String> {
         self.keyless_providers
             .iter()
-            .map(|(provider, why)| {
+            .filter_map(|(provider, why)| {
                 let models: Vec<&str> = self
                     .models
                     .iter()
-                    .filter(|(_, m)| &m.provider == provider)
+                    .filter(|(alias, m)| {
+                        &m.provider == provider && !self.builtin_models.contains(*alias)
+                    })
                     .map(|(alias, _)| alias.as_str())
                     .collect();
+                if models.is_empty() && self.quiet_keyless.contains(provider) {
+                    return None;
+                }
                 let models = if models.is_empty() {
                     String::new()
                 } else {
@@ -942,10 +958,10 @@ impl Config {
                 };
                 // Code quotes keep the underscores when the TUI renders
                 // the notice as Markdown.
-                format!(
+                Some(format!(
                     "{why}, so the `{provider}` provider is off{models}. \
                      Set it up and restart Rocinante to use it."
-                )
+                ))
             })
             .collect()
     }

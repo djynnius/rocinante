@@ -177,7 +177,7 @@ fn startup_picker(use_tui: bool, no_tui: bool) -> Picker {
 ///
 /// Interactively, a remembered or default model whose provider is off for a
 /// missing API key counts as no choice, so the picker offers another; so
-/// does one NVIDIA no longer has, and the picker says so.
+/// does one NVIDIA no longer has. The picker says which, and why.
 ///
 /// `main` — the alias Rocinante used to build in — counts as no choice
 /// unless the config still defines it.
@@ -191,31 +191,26 @@ async fn resolve_startup_model(
         return Ok(m.to_string());
     }
     // A remembered model whose provider is off (its API key isn't set) is
-    // passed over when we can ask for another; without a picker it is kept,
-    // so the error names the missing key.
+    // passed over when we can ask for another, and the picker says why;
+    // without a picker it is kept, so the error names the missing key.
     let can_pick = !matches!(picker, Picker::None);
-    let chosen = |m: &str| {
-        !m.trim().is_empty()
-            && !config.is_retired_main(m)
-            && (!can_pick || config.missing_key(m).is_none())
-    };
     let mut note = None;
     for m in [state::load().last_model, config.defaults.model.clone()]
         .into_iter()
         .flatten()
-        .filter(|m| chosen(m))
+        .filter(|m| !m.trim().is_empty() && !config.is_retired_main(m))
     {
-        let gone = if can_pick {
-            first_run::gone_model(config, &m).await
-        } else {
-            None
-        };
-        match gone {
-            Some(why) => {
-                note.get_or_insert(why);
+        if can_pick {
+            if let Some((_, why)) = config.missing_key(&m) {
+                note.get_or_insert(format!("`{m}` can't start: {why}"));
+                continue;
             }
-            None => return Ok(m),
+            if let Some(why) = first_run::gone_model(config, &m).await {
+                note.get_or_insert(why);
+                continue;
+            }
         }
+        return Ok(m);
     }
     // Only look for choices (which asks Ollama) when we will prompt.
     let chosen = match picker {
