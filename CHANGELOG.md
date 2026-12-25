@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Crew members work in their own copies of the project.** A member that
+  changes files works in a clone of the whole project (`.git` and build
+  output included), made in a second or two with next to no disk, so it
+  works alongside the main agent and the rest of the crew instead of
+  waiting for them. When it finishes, its changes are brought in with a
+  three-way merge: changes made in the project meanwhile stay, and where
+  both changed the same lines, fred picks what stays or hands them back for
+  the member to redo on top. When files changed on both sides fall under
+  the same check, the combined files are checked again before they go in.
+  The member's reply ends with what was brought in and how each clash was
+  settled. Needs a filesystem that clones files (APFS, Btrfs, XFS);
+  elsewhere, or with `[crew] copies = false`, members take turns as before.
+
 ## [1.16.0] — 2026-12-25
 
 Agents that change files now take turns, so the main agent and the crew

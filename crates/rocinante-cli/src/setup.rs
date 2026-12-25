@@ -232,6 +232,11 @@ pub async fn build(
                 Arc::clone(&shared_config),
             ));
             tools.register(Arc::clone(&decide) as Arc<dyn rocinante_core::tools::Tool>);
+            // fred also settles lines a crew member's copy and the project
+            // both changed.
+            if let Some(crew) = &crew {
+                crew.set_decider(&decide);
+            }
             decider = Some(decide);
         }
     }

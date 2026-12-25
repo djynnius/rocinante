@@ -769,6 +769,7 @@ show = "badge"            # hidden | badge | findings
 [crew]                    # see Subagents
 persistent = true         # task delegations go to long-lived members
 max_idle = "30m"          # a member idle this long drops its context
+copies = true             # members that change files work in their own copy of the project
 
 [decisions]               # see Decisions
 # model = "local/kev-4b"  # a decision GGUF, typesafe/jev-latest, or any chat model; unset = the session's model
@@ -867,26 +868,75 @@ parallel fan-out, `✓` after finishing this turn — and disappear when idle.
 Permission asks bubble up tagged with the agent name (in auto and turbo the
 crew follows your mode, so they don't ask). Multiple read-only
 delegations issued together run in parallel, and the residency gate stops
-two big local models from thrashing (below). Agents that change files take
-turns instead (next section).
+two big local models from thrashing (below). Crew members that change files
+work in their own copies of the project, so they work in parallel too
+(next section).
+
+### Crew members' own copies
+
+A crew member whose tools can change files (`edit`, `write` or `bash`) works
+in its own copy of the project, so it works alongside the main agent and the
+rest of the crew instead of waiting for them. The copy holds the whole
+project, `.git` and build output included, so builds, tests and git work
+there as they do in the project. It is a clone: it shares the files' data
+with the project until one side changes a file, so making it takes a second
+or two and next to no disk. Copies live in `~/.rocinante/copies` and are
+deleted when the job ends. A build in a fresh copy recompiles the project's
+own code once (its folder changed), and the copy holds that build output
+until it is deleted.
+
+When the member finishes, its changes are brought into the project:
+
+- A file only the member changed is copied in.
+- A file that also changed in the project meanwhile (by you, the main agent
+  or another member) is combined line by line, so both sets of changes stay.
+- Where both changed the same lines, fred picks what stays: the project's
+  lines, the member's, or both in either order. He can also hand the lines
+  back, and the member then makes its change again on top of the project's
+  lines. The member also redoes it itself when fred isn't aboard, can't
+  decide, or the lines are too long to weigh as a choice.
+- A file that can't be combined line by line (not text, or very large), or
+  one deleted on one side and changed on the other, keeps the project's
+  version, and the member is asked to make its change again.
+- When files changed on both sides fall under the same check (`cargo
+  check`, `tsc`, …), the combined files are checked again in the member's
+  copy, and the member fixes what fails, before its changes go in.
+
+The member's reply ends with what happened, such as
+``Brought into the project: `src/parser.rs`, `tests/parse.rs` (new).``, and a
+line for each clash saying how it was settled.
+
+Bringing changes in, and any redo or check after a clash, takes the write
+turn (next section), so a member's changes land between the main agent's
+turns, never in the middle of one. Files your `.gitignore` leaves out (build
+output, `node_modules`, `.env`) are never brought in, and neither is
+anything under `.git`: a commit made in a copy is lost, so members are told
+not to commit.
+
+Copies need a filesystem that can clone files: APFS on macOS, Btrfs or XFS
+on Linux. On other filesystems (most Windows drives, ext4 on Linux), in a
+project of more than 50,000 files, or with `[crew] copies = false`, crew
+members take turns changing the project itself instead. One-off subagents
+(`[crew] persistent = false`) always take turns.
 
 ### Taking turns with files
 
-Only one agent changes the project's files at a time, so no one edits over
-another's work or runs the checks on a change someone else is halfway
-through. A crew member whose tools can change files (`edit`, `write` or
-`bash`) holds the turn for its whole job. The main agent takes it at its
-first edit or command that actually runs, so a turn that only reads and
-answers blocks nobody, and an edit you deny doesn't count. It then holds it
-until the turn ends, checks and hooks included. Whoever comes next waits and
+Only one agent changes the project's own files at a time, so no one edits
+over another's work or runs the checks on a change someone else is halfway
+through. The main agent takes the turn at its first edit or command that
+actually runs, so a turn that only reads and answers blocks nobody, and an
+edit you deny doesn't count. It then holds it until the turn ends, checks
+and hooks included. A crew member takes it to bring its changes in, or,
+where there are no copies, for its whole job. Whoever comes next waits and
 says for whom: `main waits for camina to finish changing files` as a notice,
 `⏳ waits for main` in the crew pane's roster and on a task card.
 
-When the main agent delegates while it holds the turn, the crew member works
-under the main agent's hold and doesn't wait for it, which would never end.
-That delegation also runs ahead of anything else the member has waiting.
-Several such delegations take turns among themselves. Read-only members
-never wait.
+When the main agent delegates while it holds the turn, the crew member
+changes files under the main agent's hold and doesn't wait for it, which
+would never end. That delegation also runs ahead of anything else the member
+has waiting, and a member already waiting to bring in an earlier job's
+changes brings them in first, under the same hold. Several such delegations
+take turns among themselves. Read-only members never wait.
 
 One more guard: a `write` is refused when the file changed after that agent
 last read it, by you in your editor, another agent or a command, since

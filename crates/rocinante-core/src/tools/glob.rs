@@ -10,7 +10,7 @@ use super::traits::{Tool, ToolCtx, ToolKind, ToolOutput, truncate_output};
 /// Folders the file tools never walk into: version control, and caches that
 /// hold no project source. Every other dotfile and dot-folder is seen
 /// (`.eslintrc.json`, `.github/`, `.cargo/config.toml`).
-const SKIPPED: &[&str] = &[
+pub(crate) const SKIPPED: &[&str] = &[
     ".git",
     ".hg",
     ".svn",

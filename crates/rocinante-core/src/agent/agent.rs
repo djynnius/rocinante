@@ -341,6 +341,33 @@ impl Agent {
         self
     }
 
+    /// The folder the agent's tools and checks work in.
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.settings.cwd
+    }
+
+    /// Work in `cwd` from the next call on: a crew member in its own copy
+    /// of the project, or in the project itself.
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        self.settings.cwd = cwd;
+    }
+
+    /// Run the project's check over `files` as after a turn that edited
+    /// them, fix passes included: a crew member's copy, once the changes
+    /// made beside its own are in it. The last fix pass's reply, and the
+    /// checks still failing at the end.
+    pub async fn recheck(&mut self, files: BTreeSet<PathBuf>) -> (Option<String>, Option<String>) {
+        let turn_id = Uuid::new_v4();
+        self.cancel = CancellationToken::new();
+        *self.cancel_slot.lock().unwrap() = self.cancel.clone();
+        self.events.send(AgentEvent::TurnStarted { turn_id });
+        let mut text = String::new();
+        let failing = self.run_checks(files, &mut text).await;
+        *self.write_hold.get_mut().unwrap() = None;
+        self.events.send(AgentEvent::TurnFinished { turn_id });
+        ((!text.trim().is_empty()).then_some(text), failing)
+    }
+
     /// Hold the write gate for the rest of this turn, waiting (and saying
     /// for whom) while another agent changes files. False when Esc ended
     /// the wait. Edits and commands run one at a time, so only one call
@@ -1345,18 +1372,21 @@ impl Agent {
 
     /// Run the project's check over this turn's edits; while it fails, hand
     /// the errors back for a fix pass, up to `[checks] fix_rounds`. Every
-    /// check shows as a `check` step; one that could not run says so.
-    async fn run_checks(&mut self, mut edited: BTreeSet<PathBuf>, final_text: &mut String) {
-        let Some(settings) = self.checks.clone() else {
-            return;
-        };
+    /// check shows as a `check` step; one that could not run says so. The
+    /// checks still failing at the end, if any.
+    async fn run_checks(
+        &mut self,
+        mut edited: BTreeSet<PathBuf>,
+        final_text: &mut String,
+    ) -> Option<String> {
+        let settings = self.checks.clone()?;
         // The work review runs its own check command.
         if self
             .scrutiny
             .as_ref()
             .is_some_and(|s| s.runs_check_command())
         {
-            return;
+            return None;
         }
         let rounds = settings.config.fix_rounds;
         let mut round = 0u32;
@@ -1395,14 +1425,14 @@ impl Agent {
                     Outcome::NotRun(_) => {}
                 }
                 if self.cancel.is_cancelled() {
-                    return;
+                    return None;
                 }
             }
             if failures.is_empty() {
                 if passed {
                     self.known_failure = None;
                 }
-                return;
+                return None;
             }
             let fingerprint = checks::fingerprint(&failures);
             let labels = checks::labels(&failures);
@@ -1413,7 +1443,7 @@ impl Agent {
                          back to the model again."
                     ),
                 });
-                return;
+                return Some(labels);
             }
             if round >= rounds {
                 self.known_failure = Some(fingerprint);
@@ -1425,7 +1455,7 @@ impl Agent {
                 self.events.send(AgentEvent::Notice {
                     message: format!("✗ {labels} still fails{tries}."),
                 });
-                return;
+                return Some(labels);
             }
             round += 1;
             self.push_message(Message::user(checks::fix_prompt(&failures)));
@@ -1434,7 +1464,7 @@ impl Agent {
                 *final_text = outcome.final_text;
             }
             if outcome.result.is_err() || self.cancel.is_cancelled() {
-                return;
+                return None;
             }
             if outcome.edited.is_empty() {
                 // It changed nothing: it took the errors for older ones.
@@ -1442,7 +1472,7 @@ impl Agent {
                 self.events.send(AgentEvent::Notice {
                     message: format!("✗ {labels} still fails; the model made no changes for it."),
                 });
-                return;
+                return Some(labels);
             }
             edited.extend(outcome.edited);
         }

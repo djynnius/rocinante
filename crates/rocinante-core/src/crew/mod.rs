@@ -10,6 +10,10 @@
 //! frontends and the `task` tool, lazy spawn, idle reaping, and members end
 //! when the manager is dropped (their inboxes close).
 
+mod copy;
+mod merge;
+mod own_copy;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -33,6 +37,7 @@ use crate::config::Config;
 use crate::permissions::PermissionEngine;
 use crate::provider_factory;
 use crate::scheduler::Scheduler;
+use own_copy::Copies;
 
 /// Asked of a member by `@name report`: its summary goes to the main agent.
 pub const REPORT_PROMPT: &str = "Summarize for the main agent, in a few bullet points, what you found or did in this conversation so far and anything it should know or decide. Plain text only.";
@@ -83,6 +88,10 @@ struct MemberShared {
     in_turn: AtomicBool,
     /// Progress sink of the running job.
     sink: Mutex<Option<(EventSender, String)>>,
+    /// The member's copy and the project, once it has worked in a copy
+    /// (the copy's folder is the same for every job): what it shows names
+    /// the project's files.
+    shown_as: Mutex<Option<(PathBuf, PathBuf)>>,
     frontend: EventSender,
 }
 
@@ -133,6 +142,8 @@ pub struct CrewManager {
     /// Main model tag, shared with the frontend (residency decisions).
     main_model: Arc<std::sync::Mutex<String>>,
     write_gate: Arc<WriteGate>,
+    /// Where writers' own copies of the project go (`[crew] copies`).
+    copies: Option<Arc<Copies>>,
     members: Mutex<HashMap<String, MemberHandle>>,
     /// Reports waiting for the main agent's next turn: (member, text).
     main_reports: Arc<Mutex<Vec<(String, String)>>>,
@@ -156,6 +167,7 @@ impl CrewManager {
             tracing::warn!(error = %e, "bad [crew] max_idle; using 30m");
             Duration::from_secs(30 * 60)
         });
+        let copies = config.crew.copies.then(Copies::in_home).flatten();
         Arc::new(Self {
             config,
             permissions,
@@ -167,6 +179,7 @@ impl CrewManager {
             pinned_model,
             main_model,
             write_gate: WriteGate::new(),
+            copies,
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
             provider_override: None,
@@ -192,6 +205,7 @@ impl CrewManager {
             pinned_model: Arc::new(std::sync::Mutex::new(None)),
             main_model: Arc::new(std::sync::Mutex::new("mock".into())),
             write_gate: WriteGate::new(),
+            copies: None,
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
             provider_override: Some(provider),
@@ -202,6 +216,14 @@ impl CrewManager {
     /// ephemeral `task` path.
     pub fn write_gate(&self) -> Arc<WriteGate> {
         Arc::clone(&self.write_gate)
+    }
+
+    /// The `decide` tool, so fred settles lines a member's copy and the
+    /// project both changed. Without it the member redoes those itself.
+    pub fn set_decider(&self, decider: &Arc<crate::agent::decide::DecideTool>) {
+        if let Some(copies) = &self.copies {
+            copies.set_decider(decider);
+        }
     }
 
     /// Profile names a user may address with `@name`.
@@ -516,6 +538,7 @@ impl CrewManager {
             generation: AtomicU64::new(0),
             in_turn: AtomicBool::new(false),
             sink: Mutex::new(None),
+            shown_as: Mutex::new(None),
             frontend: self.events.clone(),
         });
         // A model change: the old member hands its transcript over once
@@ -538,6 +561,9 @@ impl CrewManager {
                 max_idle: self.max_idle,
                 writes: profile_writes(&profile),
                 write_gate: Arc::clone(&self.write_gate),
+                copies: self.copies.clone(),
+                project: self.cwd.clone(),
+                router: Arc::clone(&self.router),
                 scheduler: self.scheduler.clone(),
                 sub_ref,
                 config: Arc::clone(&self.config),
@@ -580,6 +606,11 @@ struct MemberRun {
     max_idle: Duration,
     writes: bool,
     write_gate: Arc<WriteGate>,
+    /// Where a writer's own copy goes; None takes turns in the project.
+    copies: Option<Arc<Copies>>,
+    /// The project folder.
+    project: PathBuf,
+    router: Arc<ReplyRouter>,
     scheduler: Option<Arc<Scheduler>>,
     sub_ref: crate::scheduler::ModelRef,
     config: Arc<Config>,
@@ -638,30 +669,47 @@ async fn member_loop(
         let Some(job) = pick_up(&ctx, job) else {
             continue;
         };
-        // A writer holds the write gate for its whole job.
-        let hold = if !ctx.writes {
-            None
-        } else if let Some(gate) = job.lent.clone() {
-            hold_gate(&gate, &ctx, &job).await
-        } else {
-            // While this waits for the shared gate, a job lent its holder's
-            // hold runs first: the holder is waiting for that job, and so
-            // would never let go.
-            loop {
-                let first = tokio::select! {
-                    biased;
-                    Some(first) = lent.recv() => first,
-                    hold = hold_gate(&ctx.write_gate, &ctx, &job) => break hold,
-                };
-                if let Some(first) = pick_up(&ctx, *first) {
-                    let gate = first.lent.clone().unwrap_or_else(WriteGate::new);
-                    let hold = hold_gate(&gate, &ctx, &first).await;
-                    run_picked(&mut agent, &mut ctx, first, hold).await;
-                }
+        if ctx.writes && ctx.copies.as_ref().is_some_and(|c| c.on()) {
+            let mut next = Some(job);
+            while let Some(job) = next.take() {
+                next = own_copy::run(&mut agent, &mut ctx, job, &mut lent).await;
             }
-        };
-        run_picked(&mut agent, &mut ctx, job, hold).await;
+            continue;
+        }
+        take_turns(&mut agent, &mut ctx, job, &mut lent).await;
     }
+}
+
+/// A job in the project itself: a writer holds the write gate for the
+/// whole job. While it waits for the shared gate, a job lent its holder's
+/// hold runs first: the holder is waiting for that job, and so would never
+/// let go.
+async fn take_turns(
+    agent: &mut Agent,
+    ctx: &mut MemberRun,
+    job: Job,
+    lent: &mut mpsc::UnboundedReceiver<Box<Job>>,
+) {
+    agent.set_cwd(ctx.project.clone());
+    let hold = if !ctx.writes {
+        None
+    } else if let Some(gate) = job.lent.clone() {
+        hold_gate(&gate, ctx, &job).await
+    } else {
+        loop {
+            let first = tokio::select! {
+                biased;
+                Some(first) = lent.recv() => first,
+                hold = hold_gate(&ctx.write_gate, ctx, &job) => break hold,
+            };
+            if let Some(first) = pick_up(ctx, *first) {
+                let gate = first.lent.clone().unwrap_or_else(WriteGate::new);
+                let hold = hold_gate(&gate, ctx, &first).await;
+                run_picked(agent, ctx, first, hold).await;
+            }
+        }
+    };
+    run_picked(agent, ctx, job, hold).await;
 }
 
 /// Count a job off the queue; None when it was stopped or cancelled while
@@ -722,19 +770,18 @@ async fn hold_gate(gate: &Arc<WriteGate>, ctx: &MemberRun, job: &Job) -> Option<
 /// Run a picked-up job under `hold` (a writer's), reply, and settle the
 /// status. A writer with no hold was stopped while it waited.
 async fn run_picked(agent: &mut Agent, ctx: &mut MemberRun, mut job: Job, hold: Option<WriteHold>) {
-    let name = ctx.shared.name.clone();
     if ctx.writes && hold.is_none() {
-        if let Some(tx) = job.msg.reply {
-            let _ = tx.send(Err("subagent cancelled".into()));
-        }
-        let queued = ctx.shared.queued.load(Ordering::SeqCst);
-        ctx.shared.set_status(if queued > 0 {
-            MemberStatus::Queued(queued)
-        } else {
-            MemberStatus::Idle
-        });
+        dropped(ctx, job, "subagent cancelled");
         return;
     }
+    let result = work_on(agent, ctx, &mut job).await;
+    drop(hold);
+    finish(ctx, job, result);
+}
+
+/// The job's turn; the first one after a model change starts from its
+/// predecessor's summary.
+async fn work_on(agent: &mut Agent, ctx: &mut MemberRun, job: &mut Job) -> Result<String, String> {
     if let Some(rx) = ctx.carry.take()
         && let Some(summary) = carried_summary(rx, ctx).await
     {
@@ -743,8 +790,19 @@ async fn run_picked(agent: &mut Agent, ctx: &mut MemberRun, mut job: Job, hold: 
             job.msg.text
         );
     }
-    let result = run_job(agent, ctx, &job.msg.text, job.progress, job.cancel.as_ref()).await;
-    drop(hold);
+    run_job(
+        agent,
+        ctx,
+        &job.msg.text,
+        job.progress.clone(),
+        job.cancel.as_ref(),
+    )
+    .await
+}
+
+/// Send the job's reply where it goes and settle the member's status.
+fn finish(ctx: &MemberRun, job: Job, result: Result<String, String>) {
+    let name = ctx.shared.name.clone();
     let reply = match &result {
         Ok(t) => t.clone(),
         Err(e) => format!("(failed: {e})"),
@@ -761,7 +819,7 @@ async fn run_picked(agent: &mut Agent, ctx: &mut MemberRun, mut job: Job, hold: 
         job.msg.from.clone()
     };
     ctx.frontend.send(AgentEvent::Crew(CrewEvent::Message {
-        from: Addr::Member(name.clone()),
+        from: Addr::Member(name),
         to,
         text: reply,
         thread: job.msg.thread,
@@ -769,6 +827,19 @@ async fn run_picked(agent: &mut Agent, ctx: &mut MemberRun, mut job: Job, hold: 
     if let Some(tx) = job.msg.reply {
         let _ = tx.send(result);
     }
+    settle_status(ctx);
+}
+
+/// A job that ended before it ran: its sender hears `why`.
+fn dropped(ctx: &MemberRun, job: Job, why: &str) {
+    if let Some(tx) = job.msg.reply {
+        let _ = tx.send(Err(why.to_string()));
+    }
+    settle_status(ctx);
+}
+
+/// Idle, or how many jobs wait.
+fn settle_status(ctx: &MemberRun) {
     let queued = ctx.shared.queued.load(Ordering::SeqCst);
     ctx.shared.set_status(if queued > 0 {
         MemberStatus::Queued(queued)
@@ -885,6 +956,11 @@ async fn relay_member_events(mut rx: broadcast::Receiver<AgentEvent>, shared: Ar
             Ok(e) => e,
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => break,
+        };
+        let shown_as = shared.shown_as.lock().unwrap().clone();
+        let event = match &shown_as {
+            Some((work, project)) => own_copy::in_project_terms(event, work, project),
+            None => event,
         };
         let sink = shared.sink.lock().unwrap().clone();
         if let Some((events, tag)) = &sink {
@@ -1066,6 +1142,7 @@ mod tests {
             pinned_model: Arc::new(std::sync::Mutex::new(None)),
             main_model: Arc::new(std::sync::Mutex::new("mock".into())),
             write_gate: WriteGate::new(),
+            copies: None,
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
             provider_override: Some(Arc::new(Counting { delay })),
@@ -1215,6 +1292,319 @@ mod tests {
         crew.send_from_user("camina", "now this").unwrap();
         let (_, text) = reply_from(&mut rx, "camina").await;
         assert_eq!(text, "1 asks; last: now this");
+    }
+
+    /// Writes `notes.txt` with its first reply: the text after `write:` in
+    /// the ask. Asked to make its change again, it edits instead, as
+    /// `redo: old=>new` says. Then it says "done". Keeps every ask it got.
+    #[derive(Default)]
+    struct Writing {
+        asks: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Provider for Writing {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        fn caps(&self) -> Capabilities {
+            Capabilities {
+                native_tools: true,
+                structured_output: false,
+                is_local: false,
+            }
+        }
+        async fn chat(&self, req: ChatRequest) -> Result<ChatStream, ProviderError> {
+            let last = req.messages.last();
+            let deltas = if last.is_some_and(|m| m.role == Role::Tool) {
+                vec![
+                    Ok(ChatDelta::Text("done".into())),
+                    Ok(ChatDelta::Done(StopReason::EndTurn)),
+                ]
+            } else {
+                let ask = last.map(|m| m.content.clone()).unwrap_or_default();
+                self.asks.lock().unwrap().push(ask.clone());
+                let job = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::User && m.content.contains("write:"))
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                let after = |marker: &str| {
+                    job.split(marker)
+                        .nth(1)
+                        .unwrap_or("")
+                        .split('|')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .replace("\\n", "\n")
+                };
+                let call = if ask.contains("Make these changes of yours again") {
+                    let redo = after("redo:");
+                    let (old, new) = redo.split_once("=>").unwrap_or_default();
+                    rocinante_providers::ToolCall {
+                        id: "e1".into(),
+                        name: "edit".into(),
+                        arguments: serde_json::json!({
+                            "path": "notes.txt", "old_string": old, "new_string": new
+                        }),
+                    }
+                } else {
+                    rocinante_providers::ToolCall {
+                        id: "w1".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({
+                            "path": "notes.txt", "content": after("write:")
+                        }),
+                    }
+                };
+                vec![
+                    Ok(ChatDelta::ToolCall(call)),
+                    Ok(ChatDelta::Done(StopReason::ToolUse)),
+                ]
+            };
+            Ok(Box::pin(futures::stream::iter(deltas)))
+        }
+        fn count_tokens(&self, _m: &[Message], _t: &[ToolSchema]) -> usize {
+            1
+        }
+    }
+
+    /// A crew in `project` whose writers work in copies under `root`, on
+    /// `provider`, allowed to `write` and `edit`.
+    fn copying_manager(
+        project: &std::path::Path,
+        root: &std::path::Path,
+        provider: Arc<dyn Provider>,
+    ) -> (Arc<CrewManager>, broadcast::Receiver<AgentEvent>) {
+        let config = Arc::new(
+            crate::config::load_from(
+                std::path::Path::new("/nonexistent/a.toml"),
+                std::path::Path::new("/nonexistent/b.toml"),
+            )
+            .unwrap(),
+        );
+        let (tx, rx) = broadcast::channel(1024);
+        let permissions = crate::config::PermissionsConfig {
+            allow: vec!["Write".into(), "Edit".into()],
+            ..Default::default()
+        };
+        let manager = CrewManager {
+            permissions: Arc::new(PermissionEngine::from_config(&permissions)),
+            scheduler: None,
+            router: Arc::new(ReplyRouter::default()),
+            events: EventSender::new(tx),
+            cwd: project.to_path_buf(),
+            max_idle: LONG,
+            pinned_model: Arc::new(std::sync::Mutex::new(None)),
+            main_model: Arc::new(std::sync::Mutex::new("mock".into())),
+            write_gate: WriteGate::new(),
+            copies: Some(Copies::at(root.to_path_buf())),
+            members: Mutex::new(HashMap::new()),
+            main_reports: Arc::new(Mutex::new(Vec::new())),
+            provider_override: Some(provider),
+            config,
+        };
+        (Arc::new(manager), rx)
+    }
+
+    /// A project with `notes.txt`, the folder its copies go in, and whether
+    /// this filesystem clones (always on macOS: there the tests run).
+    fn notes_project(notes: &str) -> Option<(tempfile::TempDir, PathBuf, PathBuf)> {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("notes.txt"), notes).unwrap();
+        let root = tmp.path().join("copies");
+        match copy::ProjectCopy::make(&project, &tmp.path().join("probe")) {
+            Ok(probe) => probe.discard(),
+            Err(e) if copy::cannot_clone(&e) && !cfg!(target_os = "macos") => return None,
+            Err(e) => panic!("no copy: {e}"),
+        }
+        Some((tmp, project, root))
+    }
+
+    fn notes(project: &std::path::Path) -> String {
+        std::fs::read_to_string(project.join("notes.txt")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_writer_works_in_its_own_copy_while_main_changes_files() {
+        let Some((_tmp, project, root)) = notes_project("eggs\nbread\n") else {
+            return;
+        };
+        let (crew, mut rx) = copying_manager(&project, &root, Arc::new(Writing::default()));
+        let main = crew.write_gate().try_hold("main").unwrap();
+        crew.send_from_user("camina", "add milk. write: eggs\\nbread\\nmilk\\n")
+            .unwrap();
+        // camina works at once, in its copy; only bringing the change in
+        // waits for main.
+        status_becomes(
+            &crew,
+            "camina",
+            MemberStatus::WaitingWrite {
+                holder: "main".into(),
+            },
+        )
+        .await;
+        let work = root
+            .join(format!("{}-camina", std::process::id()))
+            .join("work");
+        assert_eq!(notes(&work), "eggs\nbread\nmilk\n");
+        assert_eq!(notes(&project), "eggs\nbread\n", "not in the project yet");
+        // Meanwhile main changes another line of the same file.
+        std::fs::write(project.join("notes.txt"), "EGGS\nbread\n").unwrap();
+        drop(main);
+        let (to, text) = reply_from(&mut rx, "camina").await;
+        assert_eq!(to, Addr::User);
+        assert_eq!(notes(&project), "EGGS\nbread\nmilk\n", "both changes");
+        assert_eq!(
+            text,
+            "done\n\nBrought into the project: `notes.txt` (combined with changes made meanwhile)."
+        );
+        assert!(!work.exists(), "the copy is gone");
+    }
+
+    #[tokio::test]
+    async fn a_clash_goes_back_to_the_member_to_redo_on_top() {
+        let Some((_tmp, project, root)) = notes_project("eggs\nbread\n") else {
+            return;
+        };
+        let writer = Arc::new(Writing::default());
+        let (crew, mut rx) = copying_manager(&project, &root, Arc::clone(&writer) as _);
+        let main = crew.write_gate().try_hold("main").unwrap();
+        crew.send_from_user(
+            "camina",
+            "brown bread. write: eggs\\nbrown bread\\n|redo: white bread=>white and brown bread",
+        )
+        .unwrap();
+        status_becomes(
+            &crew,
+            "camina",
+            MemberStatus::WaitingWrite {
+                holder: "main".into(),
+            },
+        )
+        .await;
+        std::fs::write(project.join("notes.txt"), "eggs\nwhite bread\n").unwrap();
+        drop(main);
+        let (_, text) = reply_from(&mut rx, "camina").await;
+        assert_eq!(notes(&project), "eggs\nwhite and brown bread\n");
+        assert_eq!(
+            text,
+            "done\n\nBrought into the project: `notes.txt`.\n\
+             `notes.txt` line 2 had changed in the project too: camina redid its change on top."
+        );
+        let asks = writer.asks.lock().unwrap().clone();
+        let redo = asks.last().unwrap();
+        assert!(
+            redo.contains("`notes.txt` around line 2: you had changed\n```\nbread\n```\nto\n```\nbrown bread\n```"),
+            "{redo}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fred_settles_a_clash_he_can_decide() {
+        let Some((_tmp, project, root)) = notes_project("eggs\nbread\n") else {
+            return;
+        };
+        let (crew, mut rx) = copying_manager(&project, &root, Arc::new(Writing::default()));
+        let (decide, fred, _dir) = crate::agent::decide::tests::fred_answering(
+            "",
+            &["1: both, the project's lines first"],
+        );
+        let decide = Arc::new(decide);
+        crew.set_decider(&decide);
+        let main = crew.write_gate().try_hold("main").unwrap();
+        crew.send_from_user("camina", "add jam. write: eggs\\nbread\\njam\\n")
+            .unwrap();
+        status_becomes(
+            &crew,
+            "camina",
+            MemberStatus::WaitingWrite {
+                holder: "main".into(),
+            },
+        )
+        .await;
+        std::fs::write(project.join("notes.txt"), "eggs\nbread\nbutter\n").unwrap();
+        drop(main);
+        let (_, text) = reply_from(&mut rx, "camina").await;
+        assert_eq!(notes(&project), "eggs\nbread\nbutter\njam\n");
+        assert_eq!(
+            text,
+            "done\n\n`notes.txt` line 3 had changed in the project too: fred kept both, the \
+             project's lines first."
+        );
+        let asked = fred.payloads.lock().unwrap().join("\n");
+        assert!(asked.contains("camina's lines:\n```\njam\n```"), "{asked}");
+    }
+
+    #[tokio::test]
+    async fn a_delegation_from_main_lets_a_member_waiting_to_bring_changes_in_go_first() {
+        let Some((_tmp, project, root)) = notes_project("eggs\n") else {
+            return;
+        };
+        let (crew, mut rx) = copying_manager(&project, &root, Arc::new(Writing::default()));
+        let main = crew.write_gate().try_hold("main").unwrap();
+        crew.send_from_user("camina", "write: eggs\\nham\\n")
+            .unwrap();
+        status_becomes(
+            &crew,
+            "camina",
+            MemberStatus::WaitingWrite {
+                holder: "main".into(),
+            },
+        )
+        .await;
+        // Main delegates under its hold. camina would wait for main to bring
+        // the first job in, and main for camina: the first job goes in under
+        // the hold main lent, then the delegation runs.
+        let (tx, _) = broadcast::channel(16);
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            crew.ask_from_main(
+                "camina",
+                None,
+                "write: eggs\\nham\\ncheese\\n",
+                EventSender::new(tx),
+                "task[camina]".into(),
+                CancellationToken::new(),
+                Some(main.delegates()),
+            ),
+        )
+        .await
+        .expect("no deadlock")
+        .unwrap();
+        assert_eq!(reply, "done\n\nBrought into the project: `notes.txt`.");
+        assert_eq!(notes(&project), "eggs\nham\ncheese\n");
+        let (to, _) = reply_from(&mut rx, "camina").await;
+        assert_eq!(to, Addr::User, "the user's job answered first");
+        drop(main);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_member_drops_the_changes_it_had_not_brought_in() {
+        let Some((_tmp, project, root)) = notes_project("eggs\n") else {
+            return;
+        };
+        let (crew, _rx) = copying_manager(&project, &root, Arc::new(Writing::default()));
+        let main = crew.write_gate().try_hold("main").unwrap();
+        crew.send_from_user("camina", "write: spam\\n").unwrap();
+        status_becomes(
+            &crew,
+            "camina",
+            MemberStatus::WaitingWrite {
+                holder: "main".into(),
+            },
+        )
+        .await;
+        crew.stop("camina");
+        status_becomes(&crew, "camina", MemberStatus::Idle).await;
+        drop(main);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(notes(&project), "eggs\n");
     }
 
     #[tokio::test]

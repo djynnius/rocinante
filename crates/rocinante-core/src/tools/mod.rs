@@ -1,6 +1,6 @@
 mod bash;
 mod edit;
-mod glob;
+pub(crate) mod glob;
 mod grep;
 mod read;
 mod registry;

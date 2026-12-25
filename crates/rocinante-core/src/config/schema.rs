@@ -821,6 +821,13 @@ pub struct CrewConfig {
     /// A member idle this long drops its context (`30m`, `2h`, …).
     #[serde(default = "default_max_idle")]
     pub max_idle: String,
+    /// Members that change files work in their own copy of the project
+    /// and their changes are brought in when they finish, so they work
+    /// alongside the main agent and each other. Needs a filesystem that
+    /// clones files (APFS on macOS, Btrfs or XFS on Linux); elsewhere, or
+    /// with `false`, they take turns changing the project itself.
+    #[serde(default = "default_true")]
+    pub copies: bool,
 }
 
 fn default_max_idle() -> String {
@@ -832,6 +839,7 @@ impl Default for CrewConfig {
         Self {
             persistent: true,
             max_idle: default_max_idle(),
+            copies: true,
         }
     }
 }
