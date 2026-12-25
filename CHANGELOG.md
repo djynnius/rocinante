@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.16.0] — 2026-12-25
+
+Agents that change files now take turns, so the main agent and the crew
+never edit at the same time, and a `write` that would erase changes made
+after the file was read is refused.
+
 ### Added
 
 - **Agents take turns changing files.** The main agent holds the crew's
