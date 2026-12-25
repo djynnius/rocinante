@@ -4067,6 +4067,7 @@ mod tests {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
+    #[cfg(unix)] // only the check tests, which need a shell
     fn notices(events: &[AgentEvent]) -> Vec<String> {
         events
             .iter()
@@ -4144,6 +4145,7 @@ mod tests {
 
     /// A model that writes `out.txt` (first `broken`, then after the fix
     /// prompt `fixed`) and says so. Records each request's last user message.
+    #[cfg(unix)] // only the check tests, which need a shell
     fn writer(
         fix_content: &'static str,
         seen: Arc<Mutex<Vec<String>>>,
@@ -4183,6 +4185,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // only the check tests, which need a shell
     fn write_tools() -> ToolRegistry {
         let mut tools = ToolRegistry::default();
         tools.register(Arc::new(crate::tools::WriteTool));
