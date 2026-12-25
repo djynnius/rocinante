@@ -1911,10 +1911,12 @@ impl Agent {
         let mut config_note = None;
         let mut config_file = None;
         if decision == Decision::Ask || decision == Decision::Allow {
-            match self
-                .permissions
-                .config_gate(mode, tool.as_ref(), &call.arguments)
-            {
+            match self.permissions.config_gate(
+                mode,
+                tool.as_ref(),
+                &call.arguments,
+                &self.settings.cwd,
+            ) {
                 Some(ConfigGate::Ask { file, note }) => {
                     decision = Decision::Ask;
                     config_note = Some(note);

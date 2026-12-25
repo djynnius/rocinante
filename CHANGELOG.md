@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **The linter-config guard covers settings inside manifests**:
+  `eslintConfig`, `prettier`, `stylelint` and `lint-staged` in
+  package.json, `[tool.ruff]`, `[tool.mypy]` and the like in pyproject.toml,
+  `[lints]` in Cargo.toml, `[flake8]`/`[mypy]`/`[isort]` in setup.cfg and
+  tox.ini, `lint`/`fmt` in deno.json. An `edit` or `write` asks only when
+  those sections change (a new dependency doesn't); a `bash` command that
+  may write such a file asks when it holds lint settings.
+
 ### Fixed
 
 - **A full LESSONS.md no longer drops your Rules.** Past its cap, the file

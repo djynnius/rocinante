@@ -3,6 +3,8 @@
 //! and loosening linter or formatter config. The first is blocked outright;
 //! the second asks first (see [`super::PermissionEngine::config_gate`]).
 
+use std::collections::BTreeMap;
+
 /// Why `command` would skip git hooks, or None. Looks at every command in
 /// the line (`cd app && git commit --no-verify` counts).
 pub(crate) fn skips_git_hooks(command: &str) -> Option<&'static str> {
@@ -47,6 +49,38 @@ fn is_assignment(word: &str) -> bool {
 /// (`cat`, `grep`, `git diff`, the linter itself). `cp` and `ln` count only
 /// with the file as their destination.
 pub(crate) fn writes_lint_config(command: &str) -> Option<String> {
+    writes_file_where(command, is_lint_config)
+}
+
+/// The manifest `command` could change, if any (`package.json`,
+/// `pyproject.toml`, `Cargo.toml`, …), the same way as
+/// [`writes_lint_config`]; plus `npm pkg set eslintConfig…`, which edits
+/// package.json without naming it.
+pub(crate) fn writes_manifest(command: &str) -> Option<String> {
+    if let Some(hit) = writes_file_where(command, is_settings_manifest) {
+        return Some(hit);
+    }
+    for words in commands(command) {
+        let Some((program, args)) = program_and_args(&words) else {
+            continue;
+        };
+        if matches!(program, "npm" | "pnpm" | "yarn")
+            && args.first().is_some_and(|a| a == "pkg")
+            && args.get(1).is_some_and(|a| a == "set" || a == "delete")
+            && args[2..].iter().any(|a| {
+                PACKAGE_JSON_KEYS.iter().any(|k| {
+                    a == k || a.starts_with(&format!("{k}.")) || a.starts_with(&format!("{k}="))
+                })
+            })
+        {
+            return Some("package.json".into());
+        }
+    }
+    None
+}
+
+fn writes_file_where(command: &str, wanted: fn(&str) -> bool) -> Option<String> {
+    let is_lint_config = wanted;
     for words in commands(command) {
         // Redirects: `> file`, `>> file`, `>file`.
         for (i, w) in words.iter().enumerate() {
@@ -92,6 +126,144 @@ pub(crate) fn writes_lint_config(command: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Lint and formatter settings kept inside package.json.
+const PACKAGE_JSON_KEYS: &[&str] = &[
+    "eslintConfig",
+    "eslintIgnore",
+    "prettier",
+    "stylelint",
+    "lint-staged",
+];
+/// The `[tool.*]` tables of pyproject.toml that hold them.
+const PYPROJECT_TOOLS: &[&str] = &[
+    "ruff",
+    "black",
+    "isort",
+    "mypy",
+    "pylint",
+    "pyright",
+    "flake8",
+    "pycodestyle",
+    "pydocstyle",
+    "autopep8",
+    "bandit",
+];
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Files that keep linter or formatter settings in some of their sections,
+/// next to everything else (dependencies, versions).
+pub(crate) fn is_settings_manifest(path: &str) -> bool {
+    matches!(
+        file_name(path),
+        "package.json" | "pyproject.toml" | "Cargo.toml" | "setup.cfg" | "tox.ini" | "deno.json"
+    )
+}
+
+/// The linter and formatter settings inside a manifest: section name →
+/// its value as comparable text. `None` when `text` can't be read as that
+/// kind of file.
+pub(crate) fn lint_settings(path: &str, text: &str) -> Option<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    if text.trim().is_empty() {
+        return Some(out);
+    }
+    match file_name(path) {
+        name @ ("package.json" | "deno.json") => {
+            let value: serde_json::Value = serde_json::from_str(text).ok()?;
+            let keys: &[&str] = if name == "deno.json" {
+                &["lint", "fmt"]
+            } else {
+                PACKAGE_JSON_KEYS
+            };
+            for key in keys {
+                if let Some(v) = value.get(key) {
+                    out.insert((*key).to_string(), v.to_string());
+                }
+            }
+        }
+        name @ ("pyproject.toml" | "Cargo.toml") => {
+            let value: toml::Value = text.parse().ok()?;
+            let mut put = |label: String, v: Option<&toml::Value>| {
+                if let Some(v) = v {
+                    out.insert(label, serde_json::to_string(v).unwrap_or_default());
+                }
+            };
+            if name == "Cargo.toml" {
+                put("lints".into(), value.get("lints"));
+                put(
+                    "workspace.lints".into(),
+                    value.get("workspace").and_then(|w| w.get("lints")),
+                );
+            } else {
+                for tool in PYPROJECT_TOOLS {
+                    put(
+                        format!("tool.{tool}"),
+                        value.get("tool").and_then(|t| t.get(*tool)),
+                    );
+                }
+            }
+        }
+        // setup.cfg, tox.ini: `[flake8]`, `[mypy]`, `[mypy-pkg.*]`, `[isort]`, …
+        _ => {
+            let mut current: Option<String> = None;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(section) = trimmed.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+                    let section = section.trim().to_ascii_lowercase();
+                    let lint = [
+                        "flake8",
+                        "pycodestyle",
+                        "pep8",
+                        "mypy",
+                        "isort",
+                        "tool:isort",
+                        "pylint",
+                        "pydocstyle",
+                    ]
+                    .iter()
+                    .any(|t| {
+                        section == *t
+                            || section.starts_with(&format!("{t}-"))
+                            || section.starts_with(&format!("{t}."))
+                    });
+                    current = lint.then_some(section);
+                    if let Some(name) = &current {
+                        out.entry(name.clone()).or_default();
+                    }
+                } else if let Some(name) = &current
+                    && !trimmed.is_empty()
+                    && !trimmed.starts_with(['#', ';'])
+                {
+                    let entry = out.entry(name.clone()).or_default();
+                    entry.push_str(trimmed);
+                    entry.push('\n');
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The lint sections that differ between `before` and `after`. A file
+/// that can't be read after the change, while it had lint settings before,
+/// counts as all of them changing.
+pub(crate) fn changed_lint_settings(path: &str, before: &str, after: &str) -> Vec<String> {
+    let old = lint_settings(path, before).unwrap_or_default();
+    let Some(new) = lint_settings(path, after) else {
+        return old.into_keys().collect();
+    };
+    old.keys()
+        .chain(new.keys())
+        .filter(|k| old.get(*k) != new.get(*k))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Programs that read the files they're given (output redirects are
@@ -554,6 +726,62 @@ mod tests {
             ]
         );
         assert_eq!(commands("x ''"), vec![vec!["x".to_string(), String::new()]]);
+    }
+
+    #[test]
+    fn lint_sections_are_found_in_each_kind_of_manifest() {
+        let keys = |path: &str, text: &str| -> Vec<String> {
+            lint_settings(path, text).unwrap().into_keys().collect()
+        };
+        assert_eq!(
+            keys(
+                "package.json",
+                r#"{"name":"a","prettier":{"semi":false},"lint-staged":{"*.ts":"eslint"}}"#
+            ),
+            ["lint-staged", "prettier"]
+        );
+        assert_eq!(
+            keys("app/deno.json", r#"{"lint":{"rules":{}},"tasks":{}}"#),
+            ["lint"]
+        );
+        assert_eq!(
+            keys(
+                "pyproject.toml",
+                "[tool.black]\nline-length = 100\n[tool.mypy]\nstrict = true\n[tool.poetry]\nname = 'a'\n"
+            ),
+            ["tool.black", "tool.mypy"]
+        );
+        assert_eq!(
+            keys(
+                "Cargo.toml",
+                "[workspace.lints.clippy]\nunwrap_used = 'deny'\n[workspace]\nmembers = []\n"
+            ),
+            ["workspace.lints"]
+        );
+        assert_eq!(
+            keys(
+                "setup.cfg",
+                "[metadata]\nname = a\n[flake8]\nmax-line-length = 100\n[mypy-requests.*]\nignore_missing_imports = True\n"
+            ),
+            ["flake8", "mypy-requests.*"]
+        );
+        assert!(lint_settings("package.json", "{ not json").is_none());
+        // Broken after a change that had settings before: all of them count.
+        assert_eq!(
+            changed_lint_settings("package.json", r#"{"prettier":{}}"#, "{ broken"),
+            ["prettier"]
+        );
+        assert!(changed_lint_settings("package.json", r#"{"a":1}"#, r#"{"a":2}"#).is_empty());
+        assert_eq!(
+            writes_manifest("npm pkg delete prettier").as_deref(),
+            Some("package.json")
+        );
+        assert_eq!(writes_manifest("npm pkg set version=2.0.0"), None);
+        assert_eq!(
+            writes_manifest("python3 bump.py pyproject.toml").as_deref(),
+            Some("pyproject.toml")
+        );
+        assert_eq!(writes_manifest("grep ruff pyproject.toml"), None);
     }
 
     #[test]

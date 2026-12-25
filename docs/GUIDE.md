@@ -1392,8 +1392,18 @@ reason shown (turbo asks nothing). It covers the `edit` and `write` tools and
 any `bash` command that mentions such a file, unless the program only reads
 it (`cat`, `grep`, `git diff`, the linter itself): a shell can write a file
 in too many ways (`sed -i`, `>`, `python -c "open(…, 'w')"`) to list them.
-Settings kept inside `package.json`, `pyproject.toml` or `Cargo.toml` aren't
-covered. An allow rule for the file lets it through.
+An allow rule for the file lets it through.
+
+Settings kept inside a bigger file count too: `eslintConfig`, `prettier`,
+`stylelint` and `lint-staged` in `package.json`; `[tool.ruff]`,
+`[tool.black]`, `[tool.mypy]`, `[tool.pylint]` and the like in
+`pyproject.toml`; `[lints]` and `[workspace.lints]` in `Cargo.toml`;
+`[flake8]`, `[mypy]`, `[isort]` and the like in `setup.cfg` and `tox.ini`;
+`lint` and `fmt` in `deno.json`. For `edit` and `write`, Rocinante compares
+those sections before and after the change, so a new dependency or a version
+bump doesn't ask, and neither does re-indenting the same settings. A `bash`
+command can't be previewed, so one that may write such a file asks when the
+file holds lint settings, and so does `npm pkg set eslintConfig…`.
 
 When you say no, that file is refused without asking again for the rest of
 the turn, whichever way the model tries next; your next message starts

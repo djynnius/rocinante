@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::agent::ModeHandle;
@@ -167,21 +168,41 @@ impl PermissionEngine {
         mode: Mode,
         tool: &dyn Tool,
         args: &serde_json::Value,
+        cwd: &Path,
     ) -> Option<ConfigGate> {
         if !self.guards.lint_config || !matches!(mode, Mode::Normal | Mode::Auto) {
             return None;
         }
         // The edit tools, and bash writing one (`sed -i`, `>`, `mv`, …).
+        // In a manifest (package.json, pyproject.toml, Cargo.toml, …) only a
+        // change to its lint sections counts, not a new dependency.
+        let mut sections: Vec<String> = Vec::new();
         let path = match tool.kind() {
-            ToolKind::Edit => args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .filter(|p| guards::is_lint_config(p))
-                .map(str::to_string),
-            ToolKind::Execute if tool.name().eq_ignore_ascii_case("bash") => args
-                .get("command")
-                .and_then(|v| v.as_str())
-                .and_then(guards::writes_lint_config),
+            ToolKind::Edit => {
+                let path = args.get("path").and_then(|v| v.as_str())?;
+                if guards::is_lint_config(path) {
+                    Some(path.to_string())
+                } else if guards::is_settings_manifest(path) {
+                    sections = manifest_edit_changes(tool.name(), args, path, cwd);
+                    (!sections.is_empty()).then(|| path.to_string())
+                } else {
+                    None
+                }
+            }
+            ToolKind::Execute if tool.name().eq_ignore_ascii_case("bash") => {
+                let command = args.get("command").and_then(|v| v.as_str())?;
+                guards::writes_lint_config(command).or_else(|| {
+                    // A command can't be previewed: one that may write a
+                    // manifest counts when the manifest holds lint settings.
+                    let path = guards::writes_manifest(command)?;
+                    let text = std::fs::read_to_string(resolve(&path, cwd)).unwrap_or_default();
+                    sections = guards::lint_settings(&path, &text)
+                        .unwrap_or_default()
+                        .into_keys()
+                        .collect();
+                    (!sections.is_empty()).then_some(path)
+                })
+            }
             _ => None,
         }?;
         if self.allow_rule_matches(tool.name(), args) {
@@ -202,10 +223,18 @@ impl PermissionEngine {
                 file: path,
             });
         }
+        let what = if sections.is_empty() {
+            format!("linter or formatter config ({path})")
+        } else {
+            format!(
+                "the linter or formatter settings in {path} ({})",
+                sections.join(", ")
+            )
+        };
         Some(ConfigGate::Ask {
             note: format!(
-                "Asking because this edits linter or formatter config ({path}). Small models \
-                 sometimes loosen the rules to make errors go away instead of fixing the code."
+                "Asking because this edits {what}. Small models sometimes loosen the rules to \
+                 make errors go away instead of fixing the code."
             ),
             file: path,
         })
@@ -297,6 +326,46 @@ impl PermissionEngine {
     }
 }
 
+fn resolve(path: &str, cwd: &Path) -> PathBuf {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
+/// The lint sections an `edit` or `write` of a manifest would change: the
+/// file as it is, against the file as the call would leave it.
+fn manifest_edit_changes(
+    tool: &str,
+    args: &serde_json::Value,
+    path: &str,
+    cwd: &Path,
+) -> Vec<String> {
+    let before = std::fs::read_to_string(resolve(path, cwd)).unwrap_or_default();
+    let text = |key: &str| args.get(key).and_then(|v| v.as_str());
+    let after = match tool {
+        "write" => text("content").map(str::to_string),
+        "edit" => match (text("old_string"), text("new_string")) {
+            // An old_string that isn't there fails the edit: nothing changes.
+            (Some(old), Some(new)) if !old.is_empty() && before.contains(old) => {
+                if args.get("replace_all").and_then(|v| v.as_bool()) == Some(true) {
+                    Some(before.replace(old, new))
+                } else {
+                    Some(before.replacen(old, new, 1))
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    match after {
+        Some(after) => guards::changed_lint_settings(path, &before, &after),
+        None => Vec::new(),
+    }
+}
+
 /// One spelling per file: `./web/.eslintrc` and `web/.eslintrc` match.
 fn config_key(path: &str) -> String {
     let path = path.replace('\\', "/");
@@ -317,6 +386,95 @@ mod tests {
             deny: vec!["Bash(rm -rf:*)".into(), "Read(**/*.pem)".into()],
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn lint_settings_inside_a_manifest_ask_but_other_changes_dont() {
+        use crate::tools::WriteTool;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let pkg = "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {},\n  \"eslintConfig\": { \"rules\": { \"no-unused-vars\": \"error\" } }\n}\n";
+        std::fs::create_dir_all(cwd.join("web")).unwrap();
+        std::fs::write(cwd.join("web/package.json"), pkg).unwrap();
+        std::fs::write(
+            cwd.join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"1.0\"\n\n[tool.ruff.lint]\nselect = [\"E\", \"F\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let e = engine();
+        let gate =
+            |tool: &dyn Tool, args: serde_json::Value| e.config_gate(Mode::Auto, tool, &args, cwd);
+        let note = |g: Option<ConfigGate>| match g {
+            Some(ConfigGate::Ask { note, .. }) => note,
+            other => panic!("expected a question, got {other:?}"),
+        };
+        // Loosening a rule asks, and says which section.
+        let n = note(gate(
+            &EditTool,
+            json!({"path": "web/package.json", "old_string": "\"error\"", "new_string": "\"off\""}),
+        ));
+        assert!(
+            n.contains("settings in web/package.json (eslintConfig)"),
+            "{n}"
+        );
+        let n = note(gate(
+            &EditTool,
+            json!({"path": "pyproject.toml", "old_string": "\"E\", \"F\"", "new_string": "\"F\""}),
+        ));
+        assert!(n.contains("(tool.ruff)"), "{n}");
+        // Adding lints to a Cargo.toml asks; a whole-file write that drops a
+        // section asks too.
+        assert!(gate(&WriteTool, json!({"path": "Cargo.toml", "content": "[package]\nname = \"app\"\n[lints.clippy]\nall = \"allow\"\n"})).is_some());
+        assert!(
+            gate(
+                &WriteTool,
+                json!({"path": "web/package.json", "content": "{\"name\": \"app\"}"})
+            )
+            .is_some()
+        );
+        // Everything else in a manifest goes through.
+        for args in [
+            json!({"path": "web/package.json", "old_string": "\"1.0.0\"", "new_string": "\"1.0.1\""}),
+            json!({"path": "web/package.json", "old_string": "\"dependencies\": {}", "new_string": "\"dependencies\": {\"left-pad\": \"1\"}"}),
+            json!({"path": "pyproject.toml", "old_string": "version = \"1.0\"", "new_string": "version = \"1.1\""}),
+            // Not in the file: the edit would fail, so nothing changes.
+            json!({"path": "web/package.json", "old_string": "nope", "new_string": "x"}),
+        ] {
+            assert!(gate(&EditTool, args.clone()).is_none(), "{args}");
+        }
+        // Reformatting the same settings is no change.
+        assert!(
+            gate(
+                &WriteTool,
+                json!({"path": "web/package.json", "content": pkg.replace("\n  ", "\n    ")})
+            )
+            .is_none()
+        );
+        // Bash can't be previewed: a writer naming a manifest that holds lint
+        // settings asks; one without them doesn't, and reading never does.
+        let bash = |c: &str| gate(&BashTool, json!({"command": c}));
+        assert!(note(bash("sed -i 's/error/off/' web/package.json")).contains("(eslintConfig)"));
+        assert!(
+            bash("npm pkg set eslintConfig.rules.no-unused-vars=off").is_none(),
+            "no package.json here"
+        );
+        assert!(bash("sed -i 's/0.1.0/0.2.0/' Cargo.toml").is_none());
+        assert!(bash("cat web/package.json").is_none());
+        // A "no" holds for the rest of the turn, like any lint config.
+        e.decline_config("web/package.json");
+        assert!(matches!(
+            gate(
+                &EditTool,
+                json!({"path": "web/package.json", "old_string": "\"error\"", "new_string": "\"warn\""})
+            ),
+            Some(ConfigGate::Refuse { .. })
+        ));
+        assert!(gate(&EditTool, json!({"path": "web/package.json", "old_string": "\"1.0.0\"", "new_string": "\"2.0.0\""})).is_none());
     }
 
     #[test]
@@ -348,27 +506,43 @@ mod tests {
         let e = engine();
         let eslint = json!({"path": ".eslintrc.json"});
         for mode in [Mode::Normal, Mode::Auto] {
-            let Some(ConfigGate::Ask { file, note }) = e.config_gate(mode, &EditTool, &eslint)
+            let Some(ConfigGate::Ask { file, note }) =
+                e.config_gate(mode, &EditTool, &eslint, Path::new("/nonexistent"))
             else {
                 panic!("asks");
             };
             assert_eq!(file, ".eslintrc.json");
             assert!(note.contains("(.eslintrc.json)"), "{note}");
         }
-        assert!(e.config_gate(Mode::Turbo, &EditTool, &eslint).is_none());
         assert!(
-            e.config_gate(Mode::Auto, &EditTool, &json!({"path": "src/lib.rs"}))
+            e.config_gate(Mode::Turbo, &EditTool, &eslint, Path::new("/nonexistent"))
                 .is_none()
         );
         assert!(
-            e.config_gate(Mode::Auto, &ReadTool, &eslint).is_none(),
+            e.config_gate(
+                Mode::Auto,
+                &EditTool,
+                &json!({"path": "src/lib.rs"}),
+                Path::new("/nonexistent")
+            )
+            .is_none()
+        );
+        assert!(
+            e.config_gate(Mode::Auto, &ReadTool, &eslint, Path::new("/nonexistent"))
+                .is_none(),
             "reading it is fine"
         );
         // The same change made through bash asks too; reading it doesn't.
         let sed = json!({"command": "sed -i '' 's/error/off/' .eslintrc.json"});
-        assert!(e.config_gate(Mode::Auto, &BashTool, &sed).is_some());
+        assert!(
+            e.config_gate(Mode::Auto, &BashTool, &sed, Path::new("/nonexistent"))
+                .is_some()
+        );
         let cat = json!({"command": "cat .eslintrc.json"});
-        assert!(e.config_gate(Mode::Auto, &BashTool, &cat).is_none());
+        assert!(
+            e.config_gate(Mode::Auto, &BashTool, &cat, Path::new("/nonexistent"))
+                .is_none()
+        );
         // Once the user says no, every other way at the same file is refused
         // without asking, until their next turn.
         e.decline_config(".eslintrc.json");
@@ -379,19 +553,19 @@ mod tests {
             (&BashTool, &python),
         ] {
             assert!(
-                matches!(e.config_gate(Mode::Auto, tool, args), Some(ConfigGate::Refuse { reason, .. })
+                matches!(e.config_gate(Mode::Auto, tool, args, Path::new("/nonexistent")), Some(ConfigGate::Refuse { reason, .. })
                     if reason.contains("already said no")),
                 "{args}"
             );
         }
         let other = json!({"path": "web/.prettierrc"});
         assert!(matches!(
-            e.config_gate(Mode::Auto, &EditTool, &other),
+            e.config_gate(Mode::Auto, &EditTool, &other, Path::new("/nonexistent")),
             Some(ConfigGate::Ask { .. })
         ));
         e.new_turn();
         assert!(matches!(
-            e.config_gate(Mode::Auto, &EditTool, &eslint),
+            e.config_gate(Mode::Auto, &EditTool, &eslint, Path::new("/nonexistent")),
             Some(ConfigGate::Ask { .. })
         ));
         let allowed = PermissionEngine::from_config(&PermissionsConfig {
@@ -400,7 +574,7 @@ mod tests {
         });
         assert!(
             allowed
-                .config_gate(Mode::Auto, &EditTool, &eslint)
+                .config_gate(Mode::Auto, &EditTool, &eslint, Path::new("/nonexistent"))
                 .is_none()
         );
     }
