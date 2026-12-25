@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.15.0] — 2026-12-25
+
+Hooks: your own commands before a tool call, after an edit, and when a
+turn ends.
+
 ### Added
 
 - **Hooks** (`[[hooks]]`): your own commands at three points of a turn.
