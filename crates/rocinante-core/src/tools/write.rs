@@ -73,6 +73,7 @@ impl Tool for WriteTool {
         }
         match tokio::fs::write(&path, &args.content).await {
             Ok(()) => {
+                ctx.seen.wrote(&path, args.content.as_bytes());
                 let mut out = format!("wrote {} bytes to {}", args.content.len(), path.display());
                 if let Some(lsp) = &ctx.lsp
                     && let Some(diagnostics) =

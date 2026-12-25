@@ -185,6 +185,10 @@ pub enum MemberStatus {
     /// Not started yet: `n` messages ahead of it in the member's inbox.
     Queued(u32),
     WaitingSlot,
+    /// A writer waiting for `holder` to finish changing files.
+    WaitingWrite {
+        holder: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

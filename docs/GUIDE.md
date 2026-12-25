@@ -867,7 +867,33 @@ parallel fan-out, `✓` after finishing this turn — and disappear when idle.
 Permission asks bubble up tagged with the agent name (in auto and turbo the
 crew follows your mode, so they don't ask). Multiple read-only
 delegations issued together run in parallel, and the residency gate stops
-two big local models from thrashing (below).
+two big local models from thrashing (below). Agents that change files take
+turns instead (next section).
+
+### Taking turns with files
+
+Only one agent changes the project's files at a time, so no one edits over
+another's work or runs the checks on a change someone else is halfway
+through. A crew member whose tools can change files (`edit`, `write` or
+`bash`) holds the turn for its whole job. The main agent takes it at its
+first edit or command that actually runs, so a turn that only reads and
+answers blocks nobody, and an edit you deny doesn't count. It then holds it
+until the turn ends, checks and hooks included. Whoever comes next waits and
+says for whom: `main waits for camina to finish changing files` as a notice,
+`⏳ waits for main` in the crew pane's roster and on a task card.
+
+When the main agent delegates while it holds the turn, the crew member works
+under the main agent's hold and doesn't wait for it, which would never end.
+That delegation also runs ahead of anything else the member has waiting.
+Several such delegations take turns among themselves. Read-only members
+never wait.
+
+One more guard: a `write` is refused when the file changed after that agent
+last read it, by you in your editor, another agent or a command, since
+writing its old copy would erase that change. The agent is told to read the
+file again and then use `edit`, or write the whole file with the new changes
+kept. `edit` needs no such guard: it replaces exact text, and fails safely
+when that text is gone.
 
 ### Persistent members
 
@@ -891,7 +917,8 @@ false` to get the old behaviour: a fresh subagent per `task` call.
 **`/collaborate`** swaps the status sidebar for the crew pane (40% of the
 terminal, at least 44 columns): a roster on top — each member's state
 (`⠙` working with the current step and elapsed time, `○` idle, `?` waiting
-for your permission, `⏳` waiting for a model slot, `✕` context dropped),
+for your permission, `⏳` waiting for a model slot or for another agent to
+finish changing files, `✕` context dropped),
 queue length and token use — and below it a feed of every message, newest at
 the bottom (Shift+PgUp/PgDn or the mouse wheel over the pane scrolls it).
 Delegations from the main agent show dim (`main → miller`); your own

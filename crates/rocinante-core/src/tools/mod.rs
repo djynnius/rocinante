@@ -5,6 +5,7 @@ mod grep;
 mod read;
 mod registry;
 pub mod repair;
+mod seen;
 mod traits;
 mod write;
 
@@ -15,5 +16,6 @@ pub use glob::{GlobTool, list_project_paths};
 pub use grep::GrepTool;
 pub use read::ReadTool;
 pub use registry::ToolRegistry;
+pub use seen::SeenFiles;
 pub use traits::{Tool, ToolCtx, ToolKind, ToolOutput, render_diff, truncate_output};
 pub use write::WriteTool;

@@ -224,6 +224,8 @@ mod tests {
             router: Default::default(),
             lsp: None,
             mode: crate::config::Mode::Normal,
+            seen: Default::default(),
+            write_gate: None,
         }
     }
 

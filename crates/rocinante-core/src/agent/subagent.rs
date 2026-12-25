@@ -9,11 +9,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use super::write_gate::WriteGate;
 use async_trait::async_trait;
 use rocinante_providers::GenParams;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Mutex;
 
 use crate::config::{AgentProfileConfig, Config};
 use crate::permissions::PermissionEngine;
@@ -49,10 +49,12 @@ pub struct TaskTool {
     /// `/submodel` pin shared with the frontend: when Some, EVERY subagent
     /// runs on this model — beats profile models and per-call overrides.
     pinned_model: Arc<std::sync::Mutex<Option<String>>>,
-    /// Serializes concurrent subagents whose profiles can mutate state
-    /// (edit/write/bash) — parallel writers on one worktree conflict.
-    /// Read-only scouts bypass and run truly parallel. Shared with the crew.
-    write_gate: Arc<Mutex<()>>,
+    /// Serializes subagents whose profiles can mutate state (edit/write/
+    /// bash) with each other and with the main agent's edits: parallel
+    /// writers on one worktree conflict. Read-only scouts bypass and run
+    /// truly parallel. Shared with the crew and the main agent; a call made
+    /// while the main agent holds it brings the hold's delegates gate.
+    write_gate: Arc<WriteGate>,
     /// Persistent members for the main agent's delegations.
     crew: Option<Arc<crate::crew::CrewManager>>,
     /// Leaked once at construction — the Tool trait wants &'static str.
@@ -84,7 +86,7 @@ impl TaskTool {
             scheduler,
             main_model,
             pinned_model,
-            write_gate: Arc::new(Mutex::new(())),
+            write_gate: WriteGate::new(),
             crew: None,
             description,
         }
@@ -103,6 +105,11 @@ impl TaskTool {
             .and_then(|p| p.pinned_model(&self.config))
             .unwrap_or(&main);
         pick_model_ref(pinned.as_deref(), call_override, profile).to_string()
+    }
+
+    /// The project's write gate, for the main agent to take as well.
+    pub fn write_gate(&self) -> Arc<WriteGate> {
+        Arc::clone(&self.write_gate)
     }
 
     /// Route the main agent's delegations to persistent crew members.
@@ -166,6 +173,11 @@ pub(crate) fn resolve_subagent_model(
             provider_factory::resolve(config, profile_model).map_err(|e| e.to_string())
         }
     }
+}
+
+/// A writer's wait for the write gate, on its task card.
+pub(crate) fn write_wait_text(holder: &str) -> String {
+    format!("⏳ waits for {holder} to finish changing files")
 }
 
 /// Whether a profile's tools can change the worktree.
@@ -429,6 +441,7 @@ impl Tool for TaskTool {
                     ctx.events.clone(),
                     tag,
                     ctx.cancel.clone(),
+                    ctx.write_gate.clone(),
                 )
                 .await
             {
@@ -484,11 +497,25 @@ impl Tool for TaskTool {
         if residency.as_ref().is_some_and(|r| r.evict) {
             params.keep_alive = Some("0".into());
         }
-        // Write-capable subagents serialize among themselves; read-only
-        // scouts (no edit/write/bash) run truly parallel.
-        let _write_guard = if profile_writes(profile) {
+        // Write-capable subagents take turns with each other and the main
+        // agent's edits; read-only scouts (no edit/write/bash) run truly
+        // parallel.
+        let _write_hold = if profile_writes(profile) {
             tracing::debug!(agent = args.agent, "write-capable subagent serialized");
-            Some(self.write_gate.lock().await)
+            let gate = ctx
+                .write_gate
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&self.write_gate));
+            let wait = gate.hold(&args.agent, |holder| {
+                ctx.events.send(AgentEvent::ToolProgress {
+                    call_id: tag.clone(),
+                    chunk: write_wait_text(holder),
+                });
+            });
+            tokio::select! {
+                hold = wait => Some(hold),
+                () = ctx.cancel.cancelled() => return ToolOutput::error("subagent cancelled"),
+            }
         } else {
             None
         };

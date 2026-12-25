@@ -78,6 +78,8 @@ impl Tool for EditTool {
 
         match tokio::fs::write(&path, &updated).await {
             Ok(()) => {
+                ctx.seen
+                    .edited(&path, content.as_bytes(), updated.as_bytes());
                 let mut out = format!("replaced {replaced} occurrence(s) in {}", path.display());
                 if let Some(lsp) = &ctx.lsp
                     && let Some(diagnostics) = lsp.diagnostics_after_change(&path, &updated).await

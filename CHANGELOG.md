@@ -6,6 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Agents take turns changing files.** The main agent holds the crew's
+  write turn from its first edit or command that runs until its turn ends,
+  checks and hooks included. A crew member messaged with `@name` while the
+  main agent works on files now waits (`⏳ waits for main`) instead of
+  editing at the same time. The main agent waits for a crew member the same
+  way and says so. A delegation the main agent makes while it holds the
+  turn runs under its hold, ahead of anything else that member has
+  waiting, so the two never wait on each other.
+- **A `write` from an out-of-date copy is refused**: when the file changed
+  after that agent last read it (you in your editor, another agent, a
+  command), the agent is told to read it again and keep the new changes,
+  instead of erasing them.
+
+### Fixed
+
+- A crew member's status no longer shows a late "writing" after its turn
+  ended.
+
 ## [1.15.1] — 2026-12-25
 
 A full LESSONS.md can no longer cut off your Rules, and the linter-config

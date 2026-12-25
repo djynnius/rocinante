@@ -307,6 +307,8 @@ mod tests {
             router: std::sync::Arc::new(crate::agent::events::ReplyRouter::default()),
             lsp: None,
             mode: crate::config::Mode::Normal,
+            seen: Default::default(),
+            write_gate: None,
         };
         let out = t.run(json!({"action":"dance"}), &ctx).await;
         assert!(out.is_error && out.content.contains("unknown action"));
@@ -373,6 +375,8 @@ mod tests {
             router: std::sync::Arc::new(crate::agent::events::ReplyRouter::default()),
             lsp: None,
             mode: crate::config::Mode::Normal,
+            seen: Default::default(),
+            write_gate: None,
         };
         let shots = std::env::var_os("ROCINANTE_TEST_SHOTS").map(PathBuf::from);
         let run = |a: Value| {

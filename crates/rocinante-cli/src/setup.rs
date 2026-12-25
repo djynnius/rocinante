@@ -208,6 +208,9 @@ pub async fn build(
     });
     let mut tools = ToolRegistry::core();
     let mut decider = None;
+    // Shared by the main agent, its `task` delegations and the crew, so
+    // only one of them changes files at a time.
+    let mut write_gate = None;
     if !config.agents.is_empty() {
         let mut task = TaskTool::new(
             Arc::clone(&shared_config),
@@ -219,6 +222,7 @@ pub async fn build(
         if let Some(crew) = &crew {
             task = task.with_crew(Arc::clone(crew));
         }
+        write_gate = Some(task.write_gate());
         let task = Arc::new(task);
         tools.register(Arc::clone(&task) as Arc<dyn rocinante_core::tools::Tool>);
         // Decisions go to fred through `task`, so `decide` needs both.
@@ -429,6 +433,9 @@ pub async fn build(
     agent.set_sub_model(sub_ref);
     if let Some(crew) = &crew {
         agent = agent.with_crew(Arc::clone(crew));
+    }
+    if let Some(gate) = write_gate {
+        agent = agent.with_write_gate(gate, "main");
     }
     // Providers switched off because their API key isn't set.
     let mut notices = config.keyless_notices();

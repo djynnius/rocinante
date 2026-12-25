@@ -3636,6 +3636,7 @@ pub fn member_status_text(entry: &RosterEntry) -> String {
         MemberStatus::WaitingPermission => "waiting for permission".into(),
         MemberStatus::Queued(n) => format!("{n} queued"),
         MemberStatus::WaitingSlot => "waiting for slot".into(),
+        MemberStatus::WaitingWrite { holder } => format!("waits for {holder}"),
     }
 }
 

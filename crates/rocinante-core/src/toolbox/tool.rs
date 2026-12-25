@@ -428,6 +428,8 @@ mod tests {
             router: Default::default(),
             lsp: None,
             mode: Mode::Normal,
+            seen: Default::default(),
+            write_gate: None,
         };
         let out = t
             .run(json!({"action": "install", "name": "nope"}), &ctx)

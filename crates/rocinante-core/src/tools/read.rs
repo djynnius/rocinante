@@ -64,6 +64,7 @@ impl Tool for ReadTool {
             },
             Err(e) => return ToolOutput::error(format!("cannot read {}: {e}", path.display())),
         };
+        ctx.seen.saw(&path, content.as_bytes());
         let start = args.offset.unwrap_or(1).max(1);
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
         let total = content.lines().count();

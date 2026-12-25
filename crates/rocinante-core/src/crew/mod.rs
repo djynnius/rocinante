@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,9 @@ use crate::agent::events::{
 };
 use crate::agent::subagent::{
     EMPTY_REPORT_NUDGE, build_subagent, main_model_ref, model_ref_of, profile_writes,
-    relay_progress, resolve_subagent_model,
+    relay_progress, resolve_subagent_model, write_wait_text,
 };
+use crate::agent::write_gate::{WriteGate, WriteHold};
 use crate::agent::{Agent, Interrupter};
 use crate::config::Config;
 use crate::permissions::PermissionEngine;
@@ -57,6 +58,10 @@ struct Job {
     report_to_main: bool,
     /// `!stop` generation at enqueue; stale jobs are dropped.
     generation: u64,
+    /// Sent by the holder of the write gate (the main agent mid-edit):
+    /// the job runs under that hold, on its delegates gate, ahead of any
+    /// job of this member's still waiting for the gate.
+    lent: Option<Arc<WriteGate>>,
 }
 
 enum Envelope {
@@ -72,6 +77,10 @@ struct MemberShared {
     queued: AtomicU32,
     tokens: AtomicU64,
     generation: AtomicU64,
+    /// A turn is running. The event relay lags behind the run loop, so a
+    /// late event from a finished turn must not overwrite what the loop
+    /// set since (idle, or waiting for the write gate).
+    in_turn: AtomicBool,
     /// Progress sink of the running job.
     sink: Mutex<Option<(EventSender, String)>>,
     frontend: EventSender,
@@ -93,8 +102,17 @@ impl MemberShared {
     }
 }
 
+/// A member's inbox, its lane for jobs lent a hold, and its shared state.
+type MemberChannels = (
+    mpsc::UnboundedSender<Envelope>,
+    mpsc::UnboundedSender<Box<Job>>,
+    Arc<MemberShared>,
+);
+
 struct MemberHandle {
     inbox: mpsc::UnboundedSender<Envelope>,
+    /// Jobs from the write gate's holder (see `Job::lent`).
+    lent: mpsc::UnboundedSender<Box<Job>>,
     /// `provider/model` the member was spawned on.
     model_key: String,
     interrupter: Interrupter,
@@ -114,7 +132,7 @@ pub struct CrewManager {
     pinned_model: Arc<std::sync::Mutex<Option<String>>>,
     /// Main model tag, shared with the frontend (residency decisions).
     main_model: Arc<std::sync::Mutex<String>>,
-    write_gate: Arc<tokio::sync::Mutex<()>>,
+    write_gate: Arc<WriteGate>,
     members: Mutex<HashMap<String, MemberHandle>>,
     /// Reports waiting for the main agent's next turn: (member, text).
     main_reports: Arc<Mutex<Vec<(String, String)>>>,
@@ -148,7 +166,7 @@ impl CrewManager {
             max_idle,
             pinned_model,
             main_model,
-            write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            write_gate: WriteGate::new(),
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
             provider_override: None,
@@ -173,15 +191,16 @@ impl CrewManager {
             max_idle: Duration::from_secs(3600),
             pinned_model: Arc::new(std::sync::Mutex::new(None)),
             main_model: Arc::new(std::sync::Mutex::new("mock".into())),
-            write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            write_gate: WriteGate::new(),
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
             provider_override: Some(provider),
         })
     }
 
-    /// The worktree write gate, shared with the ephemeral `task` path.
-    pub fn write_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+    /// The worktree write gate, shared with the main agent and the
+    /// ephemeral `task` path.
+    pub fn write_gate(&self) -> Arc<WriteGate> {
         Arc::clone(&self.write_gate)
     }
 
@@ -244,6 +263,7 @@ impl CrewManager {
             None,
             None,
             false,
+            None,
         )
     }
 
@@ -270,6 +290,7 @@ impl CrewManager {
             None,
             None,
             true,
+            None,
         )
     }
 
@@ -290,6 +311,9 @@ impl CrewManager {
 
     /// The main agent delegates (`task`): queue to the member and await its
     /// reply. Progress shows on the delegating task card under `tag`.
+    /// `gate` is the one the call's writer takes: a gate other than the
+    /// shared one is the main agent's hold, lent to this job.
+    #[allow(clippy::too_many_arguments)]
     pub async fn ask_from_main(
         &self,
         name: &str,
@@ -298,7 +322,9 @@ impl CrewManager {
         progress: EventSender,
         tag: String,
         cancel: CancellationToken,
+        gate: Option<Arc<WriteGate>>,
     ) -> Result<String, String> {
+        let lent = gate.filter(|g| !Arc::ptr_eq(g, &self.write_gate));
         self.size_member(name, model_override).await?;
         let thread = Uuid::new_v4();
         self.events.send(AgentEvent::Crew(CrewEvent::Message {
@@ -321,6 +347,7 @@ impl CrewManager {
             Some((progress, tag)),
             Some(cancel.clone()),
             false,
+            lent,
         )?;
         tokio::select! {
             r = rx => r.unwrap_or_else(|_| Err("subagent stopped".into())),
@@ -369,6 +396,7 @@ impl CrewManager {
         std::mem::take(&mut *self.main_reports.lock().unwrap())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &self,
         name: &str,
@@ -377,22 +405,31 @@ impl CrewManager {
         progress: Option<(EventSender, String)>,
         cancel: Option<CancellationToken>,
         report_to_main: bool,
+        lent: Option<Arc<WriteGate>>,
     ) -> Result<(), String> {
-        let (inbox, shared) = self.ensure_member(name, model_override)?;
-        let job = Job {
+        let (inbox, lent_inbox, shared) = self.ensure_member(name, model_override)?;
+        let job = Box::new(Job {
             msg,
             progress,
             cancel,
             report_to_main,
             generation: shared.generation.load(Ordering::SeqCst),
-        };
+            lent,
+        });
         shared.queued.fetch_add(1, Ordering::SeqCst);
         if !matches!(*shared.status.borrow(), MemberStatus::Idle) {
             shared.republish();
         }
-        inbox
-            .send(Envelope::Job(Box::new(job)))
-            .map_err(|_| format!("crew member `{name}` stopped"))
+        let sent = if job.lent.is_some() {
+            lent_inbox.send(job).is_ok()
+        } else {
+            inbox.send(Envelope::Job(job)).is_ok()
+        };
+        if sent {
+            Ok(())
+        } else {
+            Err(format!("crew member `{name}` stopped"))
+        }
     }
 
     /// The live member for `name`, spawning on first use, after idle
@@ -403,7 +440,7 @@ impl CrewManager {
         &self,
         name: &str,
         model_override: Option<&str>,
-    ) -> Result<(mpsc::UnboundedSender<Envelope>, Arc<MemberShared>), String> {
+    ) -> Result<MemberChannels, String> {
         let profile = self
             .config
             .agents
@@ -433,7 +470,11 @@ impl CrewManager {
             && !handle.inbox.is_closed()
             && handle.model_key == wanted_key
         {
-            return Ok((handle.inbox.clone(), Arc::clone(&handle.shared)));
+            return Ok((
+                handle.inbox.clone(),
+                handle.lent.clone(),
+                Arc::clone(&handle.shared),
+            ));
         }
         let old = members.remove(name);
         let reaped = old.as_ref().is_some_and(|h| h.inbox.is_closed());
@@ -473,6 +514,7 @@ impl CrewManager {
                     .map_or(0, |h| h.shared.tokens.load(Ordering::SeqCst)),
             ),
             generation: AtomicU64::new(0),
+            in_turn: AtomicBool::new(false),
             sink: Mutex::new(None),
             frontend: self.events.clone(),
         });
@@ -483,11 +525,13 @@ impl CrewManager {
             h.inbox.send(Envelope::Handover(htx)).ok().map(|()| hrx)
         });
         let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
+        let (lent_tx, lent_rx) = mpsc::unbounded_channel();
         let interrupter = agent.interrupter();
         tokio::spawn(relay_member_events(rx, Arc::clone(&shared)));
         tokio::spawn(member_loop(
             agent,
             inbox_rx,
+            lent_rx,
             MemberRun {
                 shared: Arc::clone(&shared),
                 frontend: self.events.clone(),
@@ -519,12 +563,13 @@ impl CrewManager {
             name.to_string(),
             MemberHandle {
                 inbox: inbox_tx.clone(),
+                lent: lent_tx.clone(),
                 model_key,
                 interrupter,
                 shared: Arc::clone(&shared),
             },
         );
-        Ok((inbox_tx, shared))
+        Ok((inbox_tx, lent_tx, shared))
     }
 }
 
@@ -534,7 +579,7 @@ struct MemberRun {
     frontend: EventSender,
     max_idle: Duration,
     writes: bool,
-    write_gate: Arc<tokio::sync::Mutex<()>>,
+    write_gate: Arc<WriteGate>,
     scheduler: Option<Arc<Scheduler>>,
     sub_ref: crate::scheduler::ModelRef,
     config: Arc<Config>,
@@ -551,15 +596,19 @@ struct MemberRun {
 }
 
 /// A member's life: take jobs in order, one turn each, until the inbox
-/// closes, a handover is requested, or it idles past `max_idle`.
+/// closes, a handover is requested, or it idles past `max_idle`. Jobs lent
+/// the write gate's hold come first.
 async fn member_loop(
     mut agent: Agent,
     mut inbox: mpsc::UnboundedReceiver<Envelope>,
+    mut lent: mpsc::UnboundedReceiver<Box<Job>>,
     mut ctx: MemberRun,
 ) {
     let name = ctx.shared.name.clone();
     loop {
         let envelope = tokio::select! {
+            biased;
+            Some(job) = lent.recv() => Some(Envelope::Job(job)),
             e = inbox.recv() => e,
             () = tokio::time::sleep(ctx.max_idle) => {
                 let reason = format!(
@@ -573,7 +622,7 @@ async fn member_loop(
                 break;
             }
         };
-        let mut job = match envelope {
+        let job = match envelope {
             None => break,
             Some(Envelope::Handover(tx)) => {
                 let _ = tx.send(agent.messages().to_vec());
@@ -586,59 +635,97 @@ async fn member_loop(
             }
             Some(Envelope::Job(job)) => *job,
         };
-        let _ = ctx
-            .shared
-            .queued
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            });
-        let stale = job.generation < ctx.shared.generation.load(Ordering::SeqCst);
-        if stale || job.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            if let Some(tx) = job.msg.reply {
-                let _ = tx.send(Err("subagent cancelled".into()));
-            }
-            ctx.shared.republish();
+        let Some(job) = pick_up(&ctx, job) else {
             continue;
-        }
-        if let Some(rx) = ctx.carry.take()
-            && let Some(summary) = carried_summary(rx, &ctx).await
-        {
-            job.msg.text = format!(
-                "Context carried over from your earlier work this session (summarized):\n{summary}\n\n---\n\n{}",
-                job.msg.text
-            );
-        }
-        let result = run_job(
-            &mut agent,
-            &ctx,
-            &job.msg.text,
-            job.progress,
-            job.cancel.as_ref(),
-        )
-        .await;
-        let reply = match &result {
-            Ok(t) => t.clone(),
-            Err(e) => format!("(failed: {e})"),
         };
-        let to = if job.report_to_main {
-            if result.is_ok() {
-                ctx.main_reports
-                    .lock()
-                    .unwrap()
-                    .push((name.clone(), reply.clone()));
-            }
-            Addr::Main
+        // A writer holds the write gate for its whole job.
+        let hold = if !ctx.writes {
+            None
+        } else if let Some(gate) = job.lent.clone() {
+            hold_gate(&gate, &ctx, &job).await
         } else {
-            job.msg.from.clone()
+            // While this waits for the shared gate, a job lent its holder's
+            // hold runs first: the holder is waiting for that job, and so
+            // would never let go.
+            loop {
+                let first = tokio::select! {
+                    biased;
+                    Some(first) = lent.recv() => first,
+                    hold = hold_gate(&ctx.write_gate, &ctx, &job) => break hold,
+                };
+                if let Some(first) = pick_up(&ctx, *first) {
+                    let gate = first.lent.clone().unwrap_or_else(WriteGate::new);
+                    let hold = hold_gate(&gate, &ctx, &first).await;
+                    run_picked(&mut agent, &mut ctx, first, hold).await;
+                }
+            }
         };
-        ctx.frontend.send(AgentEvent::Crew(CrewEvent::Message {
-            from: Addr::Member(name.clone()),
-            to,
-            text: reply,
-            thread: job.msg.thread,
-        }));
+        run_picked(&mut agent, &mut ctx, job, hold).await;
+    }
+}
+
+/// Count a job off the queue; None when it was stopped or cancelled while
+/// it waited (its sender hears so).
+fn pick_up(ctx: &MemberRun, job: Job) -> Option<Job> {
+    let _ = ctx
+        .shared
+        .queued
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            Some(n.saturating_sub(1))
+        });
+    if job_dropped(ctx, &job) {
         if let Some(tx) = job.msg.reply {
-            let _ = tx.send(result);
+            let _ = tx.send(Err("subagent cancelled".into()));
+        }
+        ctx.shared.republish();
+        return None;
+    }
+    Some(job)
+}
+
+/// `!stop` since the job was queued, or its delegating turn cancelled.
+fn job_dropped(ctx: &MemberRun, job: &Job) -> bool {
+    job.generation < ctx.shared.generation.load(Ordering::SeqCst)
+        || job.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+}
+
+/// Wait for `gate` for `job`, showing whom the member waits for (roster
+/// and task card); None if the job is stopped or cancelled meanwhile.
+async fn hold_gate(gate: &Arc<WriteGate>, ctx: &MemberRun, job: &Job) -> Option<WriteHold> {
+    let shared = &ctx.shared;
+    let wait = gate.hold(&shared.name, |holder| {
+        shared.set_status(MemberStatus::WaitingWrite {
+            holder: holder.to_string(),
+        });
+        if let Some((events, tag)) = &job.progress {
+            events.send(AgentEvent::ToolProgress {
+                call_id: tag.clone(),
+                chunk: write_wait_text(holder),
+            });
+        }
+    });
+    tokio::pin!(wait);
+    // `!stop` bumps a counter rather than signalling: look every so often.
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            hold = &mut wait => return Some(hold),
+            _ = tick.tick() => {
+                if job_dropped(ctx, job) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Run a picked-up job under `hold` (a writer's), reply, and settle the
+/// status. A writer with no hold was stopped while it waited.
+async fn run_picked(agent: &mut Agent, ctx: &mut MemberRun, mut job: Job, hold: Option<WriteHold>) {
+    let name = ctx.shared.name.clone();
+    if ctx.writes && hold.is_none() {
+        if let Some(tx) = job.msg.reply {
+            let _ = tx.send(Err("subagent cancelled".into()));
         }
         let queued = ctx.shared.queued.load(Ordering::SeqCst);
         ctx.shared.set_status(if queued > 0 {
@@ -646,7 +733,48 @@ async fn member_loop(
         } else {
             MemberStatus::Idle
         });
+        return;
     }
+    if let Some(rx) = ctx.carry.take()
+        && let Some(summary) = carried_summary(rx, ctx).await
+    {
+        job.msg.text = format!(
+            "Context carried over from your earlier work this session (summarized):\n{summary}\n\n---\n\n{}",
+            job.msg.text
+        );
+    }
+    let result = run_job(agent, ctx, &job.msg.text, job.progress, job.cancel.as_ref()).await;
+    drop(hold);
+    let reply = match &result {
+        Ok(t) => t.clone(),
+        Err(e) => format!("(failed: {e})"),
+    };
+    let to = if job.report_to_main {
+        if result.is_ok() {
+            ctx.main_reports
+                .lock()
+                .unwrap()
+                .push((name.clone(), reply.clone()));
+        }
+        Addr::Main
+    } else {
+        job.msg.from.clone()
+    };
+    ctx.frontend.send(AgentEvent::Crew(CrewEvent::Message {
+        from: Addr::Member(name.clone()),
+        to,
+        text: reply,
+        thread: job.msg.thread,
+    }));
+    if let Some(tx) = job.msg.reply {
+        let _ = tx.send(result);
+    }
+    let queued = ctx.shared.queued.load(Ordering::SeqCst);
+    ctx.shared.set_status(if queued > 0 {
+        MemberStatus::Queued(queued)
+    } else {
+        MemberStatus::Idle
+    });
 }
 
 /// Summarize a predecessor's transcript with this member's model; the
@@ -685,7 +813,8 @@ async fn carried_summary(
     }
 }
 
-/// One turn for one job, holding the write and residency gates it needs.
+/// One turn for one job, holding the residency gate it needs (the write
+/// gate is the caller's).
 async fn run_job(
     agent: &mut Agent,
     ctx: &MemberRun,
@@ -693,11 +822,6 @@ async fn run_job(
     progress: Option<(EventSender, String)>,
     cancel: Option<&CancellationToken>,
 ) -> Result<String, String> {
-    let _write = if ctx.writes {
-        Some(ctx.write_gate.lock().await)
-    } else {
-        None
-    };
     let residency = match &ctx.scheduler {
         Some(s) => {
             let main = main_model_ref(&ctx.config, s, &ctx.main_model);
@@ -712,6 +836,7 @@ async fn run_job(
             .then(|| "0".to_string()),
     );
     *ctx.shared.sink.lock().unwrap() = progress;
+    ctx.shared.in_turn.store(true, Ordering::SeqCst);
     ctx.shared.set_status(MemberStatus::Working {
         step: "thinking".into(),
         since: Instant::now(),
@@ -720,6 +845,7 @@ async fn run_job(
     if matches!(&result, Ok(t) if t.trim().is_empty()) {
         result = submit_cancellable(agent, EMPTY_REPORT_NUDGE, cancel).await;
     }
+    ctx.shared.in_turn.store(false, Ordering::SeqCst);
     *ctx.shared.sink.lock().unwrap() = None;
     result
 }
@@ -764,14 +890,15 @@ async fn relay_member_events(mut rx: broadcast::Receiver<AgentEvent>, shared: Ar
         if let Some((events, tag)) = &sink {
             relay_progress(events, tag, &event);
         }
+        let in_turn = shared.in_turn.load(Ordering::SeqCst);
         match event {
-            AgentEvent::ToolCallStarted { summary, .. } => {
+            AgentEvent::ToolCallStarted { summary, .. } if in_turn => {
                 shared.set_status(MemberStatus::Working {
                     step: summary,
                     since: Instant::now(),
                 });
             }
-            AgentEvent::ToolProgress { call_id, .. } if call_id == SLOT_WAIT_TAG => {
+            AgentEvent::ToolProgress { call_id, .. } if in_turn && call_id == SLOT_WAIT_TAG => {
                 shared.set_status(MemberStatus::WaitingSlot);
             }
             AgentEvent::PermissionRequested {
@@ -780,7 +907,9 @@ async fn relay_member_events(mut rx: broadcast::Receiver<AgentEvent>, shared: Ar
                 tool_name,
                 detail,
             } => {
-                shared.set_status(MemberStatus::WaitingPermission);
+                if in_turn {
+                    shared.set_status(MemberStatus::WaitingPermission);
+                }
                 shared.frontend.send(AgentEvent::PermissionRequested {
                     request_id,
                     summary: format!("[{}] {summary}", shared.name),
@@ -788,7 +917,7 @@ async fn relay_member_events(mut rx: broadcast::Receiver<AgentEvent>, shared: Ar
                     detail,
                 });
             }
-            AgentEvent::DraftText { .. } | AgentEvent::AssistantText { .. } => {
+            AgentEvent::DraftText { .. } | AgentEvent::AssistantText { .. } if in_turn => {
                 if !matches!(*shared.status.borrow(), MemberStatus::Working { .. }) {
                     shared.set_status(MemberStatus::Working {
                         step: "writing".into(),
@@ -844,6 +973,9 @@ pub fn describe_status(status: &MemberStatus) -> String {
         MemberStatus::WaitingPermission => "waiting for your permission".into(),
         MemberStatus::Queued(n) => format!("{n} message(s) queued"),
         MemberStatus::WaitingSlot => "waiting for a model slot".into(),
+        MemberStatus::WaitingWrite { holder } => {
+            format!("waits for {holder} to finish changing files")
+        }
     }
 }
 
@@ -933,7 +1065,7 @@ mod tests {
             max_idle,
             pinned_model: Arc::new(std::sync::Mutex::new(None)),
             main_model: Arc::new(std::sync::Mutex::new("mock".into())),
-            write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            write_gate: WriteGate::new(),
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
             provider_override: Some(Arc::new(Counting { delay })),
@@ -987,6 +1119,7 @@ mod tests {
                     EventSender::new(tx),
                     "task[naomi]".into(),
                     CancellationToken::new(),
+                    None,
                 )
                 .await
             }
@@ -1000,6 +1133,88 @@ mod tests {
             "2 asks; last: and its tests",
             "second task sees the first"
         );
+    }
+
+    /// Poll until `name`'s status is `want`.
+    async fn status_becomes(crew: &CrewManager, name: &str, want: MemberStatus) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while crew.status(name).map(|(s, _)| s) != Some(want.clone()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} never became {want:?}: {:?}", crew.status(name)));
+    }
+
+    #[tokio::test]
+    async fn a_delegation_from_the_gate_holder_runs_ahead_of_a_member_waiting_for_it() {
+        let (crew, mut rx) = manager(Duration::ZERO, LONG);
+        // The main agent is mid-edit: it holds the write gate.
+        let main = crew.write_gate().try_hold("main").unwrap();
+        // The user's own message to camina (who edits) waits for main.
+        crew.send_from_user("camina", "tidy the parser").unwrap();
+        let waiting = MemberStatus::WaitingWrite {
+            holder: "main".into(),
+        };
+        status_becomes(&crew, "camina", waiting.clone()).await;
+        assert_eq!(
+            crew.status_line("camina"),
+            "camina: waits for main to finish changing files"
+        );
+        // Main delegates to camina under its hold: that runs now. Queued
+        // behind the user's message, it would wait for main, and main for it.
+        let (tx, _) = broadcast::channel(16);
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            crew.ask_from_main(
+                "camina",
+                None,
+                "add a test",
+                EventSender::new(tx),
+                "task[camina]".into(),
+                CancellationToken::new(),
+                Some(main.delegates()),
+            ),
+        )
+        .await
+        .expect("no deadlock")
+        .unwrap();
+        assert_eq!(reply, "1 asks; last: add a test");
+        status_becomes(&crew, "camina", waiting).await;
+        drop(main);
+        let users = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (to, text) = reply_from(&mut rx, "camina").await;
+                if to == Addr::User {
+                    return text;
+                }
+            }
+        })
+        .await
+        .expect("the user's message runs once main is done");
+        assert_eq!(users, "2 asks; last: tidy the parser");
+    }
+
+    #[tokio::test]
+    async fn a_member_waiting_for_the_write_gate_can_be_stopped() {
+        let (crew, mut rx) = manager(Duration::ZERO, LONG);
+        let main = crew.write_gate().try_hold("main").unwrap();
+        crew.send_from_user("camina", "tidy the parser").unwrap();
+        status_becomes(
+            &crew,
+            "camina",
+            MemberStatus::WaitingWrite {
+                holder: "main".into(),
+            },
+        )
+        .await;
+        crew.stop("camina");
+        status_becomes(&crew, "camina", MemberStatus::Idle).await;
+        drop(main);
+        // Nothing ran: the next message is the first camina answers.
+        crew.send_from_user("camina", "now this").unwrap();
+        let (_, text) = reply_from(&mut rx, "camina").await;
+        assert_eq!(text, "1 asks; last: now this");
     }
 
     #[tokio::test]
@@ -1028,6 +1243,7 @@ mod tests {
                     EventSender::new(tx),
                     "task[amos]".into(),
                     CancellationToken::new(),
+                    None,
                 )
                 .await
             })
@@ -1081,6 +1297,7 @@ mod tests {
                     EventSender::new(tx),
                     "task[naomi]".into(),
                     CancellationToken::new(),
+                    None,
                 )
                 .await
                 .unwrap()

@@ -1000,7 +1000,9 @@ fn member_glyph(app: &App, status: &MemberStatus, dropped: bool) -> (String, Sty
         ),
         MemberStatus::WaitingPermission => ("?".into(), Style::new().fg(Color::Yellow)),
         MemberStatus::Queued(_) => ("…".into(), Style::new().fg(Color::Cyan)),
-        MemberStatus::WaitingSlot => ("⏳".into(), Style::new().fg(Color::Yellow)),
+        MemberStatus::WaitingSlot | MemberStatus::WaitingWrite { .. } => {
+            ("⏳".into(), Style::new().fg(Color::Yellow))
+        }
     }
 }
 

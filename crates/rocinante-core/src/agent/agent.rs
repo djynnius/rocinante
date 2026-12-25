@@ -22,13 +22,14 @@ use crate::scheduler::{ModelRef, Permit, Scheduler};
 use crate::scrutiny::{self, CriticTarget, ReviewInput, Scrutiny, Verdict};
 use crate::session::{Record, SessionStore};
 use crate::tools::repair::{self, Validation};
-use crate::tools::{ToolCtx, ToolKind, ToolRegistry};
+use crate::tools::{SeenFiles, ToolCtx, ToolKind, ToolRegistry};
 
 use super::checks::{self, Check, Checks, Outcome};
 use super::events::{
     AgentEvent, EventSender, PermissionDecision, ReplyRouter, SLOT_WAIT_TAG, ScrutinyKind,
 };
 use super::repeats::{self, Repeat, Repeats};
+use super::write_gate::{WriteGate, WriteHold};
 
 /// Static configuration for one agent instance.
 pub struct AgentSettings {
@@ -205,6 +206,15 @@ pub struct Agent {
     known_failure: Option<String>,
     /// "Not checked: the project isn't trusted" is said once.
     check_trust_noticed: bool,
+    /// What this agent last saw of each file, so a `write` from an
+    /// out-of-date copy is refused.
+    seen: Arc<SeenFiles>,
+    /// The project's write gate and this agent's name on it: taken at the
+    /// turn's first edit or command that runs, held to the turn's end (the
+    /// main agent; crew members and subagents hold theirs for the whole
+    /// job).
+    write_gate: Option<(Arc<WriteGate>, String)>,
+    write_hold: Mutex<Option<WriteHold>>,
 }
 
 impl Agent {
@@ -260,6 +270,9 @@ impl Agent {
             hooks: None,
             known_failure: None,
             check_trust_noticed: false,
+            seen: Arc::new(SeenFiles::default()),
+            write_gate: None,
+            write_hold: Mutex::new(None),
         };
         agent.base_keep_alive = agent.settings.params.keep_alive.clone();
         let system = Message::system(agent.settings.system_prompt.clone());
@@ -318,6 +331,81 @@ impl Agent {
     pub fn with_crew(mut self, crew: Arc<crate::crew::CrewManager>) -> Self {
         self.crew = Some(crew);
         self
+    }
+
+    /// Take `gate` (shared with the crew and the `task` tool) as `name` at
+    /// each turn's first edit or command that runs (not one denied), and
+    /// hold it to the turn's end, checks included.
+    pub fn with_write_gate(mut self, gate: Arc<WriteGate>, name: impl Into<String>) -> Self {
+        self.write_gate = Some((gate, name.into()));
+        self
+    }
+
+    /// Hold the write gate for the rest of this turn, waiting (and saying
+    /// for whom) while another agent changes files. False when Esc ended
+    /// the wait. Edits and commands run one at a time, so only one call
+    /// ever waits here.
+    async fn hold_write_gate(&self) -> bool {
+        if self.write_hold.lock().unwrap().is_some() {
+            return true;
+        }
+        let Some((gate, name)) = &self.write_gate else {
+            return true;
+        };
+        let mut said = String::new();
+        let wait = gate.hold(name, |holder| {
+            if said != holder {
+                said = holder.to_string();
+                self.events.send(AgentEvent::Notice {
+                    message: format!(
+                        "{name} waits for {holder} to finish changing files, so the two don't \
+                         edit at once."
+                    ),
+                });
+            }
+        });
+        let hold = tokio::select! {
+            hold = wait => hold,
+            () = self.cancel.cancelled() => return false,
+        };
+        *self.write_hold.lock().unwrap() = Some(hold);
+        true
+    }
+
+    /// A whole-file `write` from an out-of-date copy would erase someone
+    /// else's change: refused, with what to do instead.
+    fn stale_write(
+        &self,
+        tool: &dyn crate::tools::Tool,
+        call: &ToolCall,
+        ctx: &ToolCtx,
+    ) -> Option<Message> {
+        if tool.name() != "write" {
+            return None;
+        }
+        let path = call.arguments.get("path").and_then(|p| p.as_str())?;
+        if !self.seen.changed_since_seen(&ctx.resolve(path)) {
+            return None;
+        }
+        self.events.send(AgentEvent::ToolFinished {
+            call_id: call.id.clone(),
+            output_preview: format!("not written: {path} changed since it was read"),
+            is_error: true,
+        });
+        Some(Message::tool_result(
+            &call.id,
+            format!("ERROR: {}", SeenFiles::refusal(path)),
+        ))
+    }
+
+    /// The gate a writer delegated from this agent takes: its hold's own
+    /// while it holds the shared gate (waiting for itself would deadlock),
+    /// else the shared one.
+    fn delegation_gate(&self) -> Option<Arc<WriteGate>> {
+        match &*self.write_hold.lock().unwrap() {
+            Some(hold) => Some(hold.delegates()),
+            None => self.write_gate.as_ref().map(|(gate, _)| Arc::clone(gate)),
+        }
     }
 
     pub fn scheduler(&self) -> Option<&Arc<Scheduler>> {
@@ -436,6 +524,7 @@ impl Agent {
         *self.cancel_slot.lock().unwrap() = self.cancel.clone();
         self.events.send(AgentEvent::TurnStarted { turn_id });
         self.iterate_verification(&ask, &mut result, None).await;
+        *self.write_hold.get_mut().unwrap() = None;
         self.events.send(AgentEvent::TurnFinished { turn_id });
     }
 
@@ -733,6 +822,8 @@ impl Agent {
                 .await;
         }
 
+        // Checks and hooks are done: the crew may change files again.
+        *self.write_hold.get_mut().unwrap() = None;
         self.events.send(AgentEvent::TurnFinished { turn_id });
         let completed = matches!(
             result,
@@ -1887,7 +1978,14 @@ impl Agent {
             router: Arc::clone(&self.router),
             lsp: self.lsp.clone(),
             mode,
+            seen: Arc::clone(&self.seen),
+            write_gate: self.delegation_gate(),
         };
+
+        // Refused before anyone is asked about it.
+        if let Some(refused) = self.stale_write(tool.as_ref(), call, &ctx) {
+            return refused;
+        }
 
         let mut decision = self
             .permissions
@@ -2002,6 +2100,23 @@ impl Agent {
                 {
                     return blocked;
                 }
+            }
+        }
+
+        // An edit or command waits for whoever else is changing files, then
+        // holds the gate to the turn's end. Waiting may have let that agent
+        // change this very file: so the stale check again.
+        if matches!(tool.kind(), ToolKind::Edit | ToolKind::Execute) {
+            if !self.hold_write_gate().await {
+                self.events.send(AgentEvent::ToolFinished {
+                    call_id: call.id.clone(),
+                    output_preview: "cancelled".into(),
+                    is_error: true,
+                });
+                return Message::tool_result(&call.id, "Cancelled before it ran.");
+            }
+            if let Some(refused) = self.stale_write(tool.as_ref(), call, &ctx) {
+                return refused;
             }
         }
 
@@ -4282,6 +4397,293 @@ mod tests {
             },
             trusted,
         })
+    }
+
+    /// (who held the shared gate, whether the call was handed it), per call.
+    type Probed = Arc<Mutex<Vec<(Option<String>, bool)>>>;
+
+    /// Records, at each call, who holds the shared write gate and whether
+    /// the call was handed that gate (else the main agent's own hold's).
+    struct GateProbe {
+        shared: Arc<WriteGate>,
+        seen: Probed,
+    }
+
+    #[async_trait]
+    impl Tool for GateProbe {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+        fn description(&self) -> &'static str {
+            "probe"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn kind(&self) -> ToolKind {
+            // Read-only, so plan mode lets it run too.
+            ToolKind::ReadOnly
+        }
+        fn describe_call(&self, _args: &serde_json::Value) -> String {
+            "probe".into()
+        }
+        async fn run(&self, _args: serde_json::Value, ctx: &ToolCtx) -> ToolOutput {
+            let handed_shared = ctx
+                .write_gate
+                .as_ref()
+                .is_some_and(|g| Arc::ptr_eq(g, &self.shared));
+            self.seen
+                .lock()
+                .unwrap()
+                .push((self.shared.holder(), handed_shared));
+            ToolOutput::ok("probed")
+        }
+    }
+
+    /// Answers with each scripted call in turn, then "done".
+    fn calls_in_turn(
+        script: Vec<(&'static str, serde_json::Value)>,
+    ) -> impl Fn(&ChatRequest) -> Result<Vec<ChatDelta>, ProviderError> {
+        move |req| {
+            let done = req.messages.iter().filter(|m| m.role == Role::Tool).count();
+            Ok(match script.get(done) {
+                Some((name, arguments)) => vec![
+                    ChatDelta::ToolCall(ToolCall {
+                        id: format!("c{done}"),
+                        name: (*name).into(),
+                        arguments: arguments.clone(),
+                    }),
+                    ChatDelta::Done(StopReason::ToolUse),
+                ],
+                None => text("done"),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_main_agent_holds_the_write_gate_from_its_first_edit_to_its_turns_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = WriteGate::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(FnProvider(calls_in_turn(vec![
+            ("probe", serde_json::json!({})),
+            (
+                "write",
+                serde_json::json!({"path": "out.txt", "content": "x"}),
+            ),
+            ("probe", serde_json::json!({})),
+        ])));
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(crate::tools::WriteTool));
+        tools.register(Arc::new(GateProbe {
+            shared: Arc::clone(&gate),
+            seen: Arc::clone(&seen),
+        }));
+        let (agent, _rx) =
+            scripted_agent(provider, tools, dir.path(), Mode::Turbo, Default::default());
+        let mut agent = agent.with_write_gate(Arc::clone(&gate), "main");
+        assert_eq!(agent.submit("go").await.unwrap().final_text, "done");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                // Before any edit: free, and a delegation takes the shared gate.
+                (None, true),
+                // After the edit: main holds it, and lends its hold instead.
+                (Some("main".to_string()), false),
+            ]
+        );
+        assert_eq!(gate.holder(), None, "let go at the end of the turn");
+    }
+
+    #[tokio::test]
+    async fn the_main_agent_waits_for_a_crew_member_changing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = WriteGate::new();
+        let camina = gate.try_hold("camina").unwrap();
+        let provider = Arc::new(FnProvider(calls_in_turn(vec![(
+            "write",
+            serde_json::json!({"path": "out.txt", "content": "x"}),
+        )])));
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(crate::tools::WriteTool));
+        let (agent, mut rx) =
+            scripted_agent(provider, tools, dir.path(), Mode::Turbo, Default::default());
+        let mut agent = agent.with_write_gate(Arc::clone(&gate), "main");
+        let turn = tokio::spawn(async move { agent.submit("go").await.map(|t| t.final_text) });
+        let notice = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(AgentEvent::Notice { message }) = rx.recv().await
+                    && message.contains("waits for")
+                {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("the wait is shown");
+        assert_eq!(
+            notice,
+            "main waits for camina to finish changing files, so the two don't edit at once."
+        );
+        assert!(!dir.path().join("out.txt").exists(), "nothing written yet");
+        drop(camina);
+        let done = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("main goes on once camina is done")
+            .unwrap();
+        assert_eq!(done.unwrap(), "done");
+        assert!(dir.path().join("out.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_denied_edit_does_not_take_the_write_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = WriteGate::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(FnProvider(calls_in_turn(vec![
+            (
+                "write",
+                serde_json::json!({"path": "out.txt", "content": "x"}),
+            ),
+            ("probe", serde_json::json!({})),
+        ])));
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(crate::tools::WriteTool));
+        tools.register(Arc::new(GateProbe {
+            shared: Arc::clone(&gate),
+            seen: Arc::clone(&seen),
+        }));
+        let (agent, _rx) =
+            scripted_agent(provider, tools, dir.path(), Mode::Plan, Default::default());
+        let mut agent = agent.with_write_gate(Arc::clone(&gate), "main");
+        agent.submit("go").await.unwrap();
+        assert!(
+            !dir.path().join("out.txt").exists(),
+            "plan mode wrote nothing"
+        );
+        assert_eq!(*seen.lock().unwrap(), [(None, true)], "and held nothing");
+    }
+
+    #[tokio::test]
+    async fn a_write_that_waited_for_the_gate_is_checked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        let gate = WriteGate::new();
+        let camina: Arc<Mutex<Option<WriteHold>>> = Arc::default();
+        let results = Arc::new(Mutex::new(Vec::<String>::new()));
+        let script = calls_in_turn(vec![
+            ("read", serde_json::json!({"path": "a.txt"})),
+            (
+                "write",
+                serde_json::json!({"path": "a.txt", "content": "one\nmine\n"}),
+            ),
+        ]);
+        let (holds, record, shared) =
+            (Arc::clone(&camina), Arc::clone(&results), Arc::clone(&gate));
+        let provider = Arc::new(FnProvider(move |req: &ChatRequest| {
+            let done: Vec<String> = req
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::Tool)
+                .map(|m| m.content.clone())
+                .collect();
+            // camina starts changing files after the model read a.txt.
+            if done.len() == 1 {
+                *holds.lock().unwrap() = shared.try_hold("camina");
+            }
+            *record.lock().unwrap() = done;
+            script(req)
+        }));
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(crate::tools::ReadTool));
+        tools.register(Arc::new(crate::tools::WriteTool));
+        let (agent, mut rx) =
+            scripted_agent(provider, tools, dir.path(), Mode::Turbo, Default::default());
+        let mut agent = agent.with_write_gate(Arc::clone(&gate), "main");
+        let turn = tokio::spawn(async move { agent.submit("add my line").await.map(|_| ()) });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(AgentEvent::Notice { message }) = rx.recv().await
+                    && message.contains("waits for camina")
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("main waits for camina");
+        // While main waits, camina adds a line to the same file.
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        camina.lock().unwrap().take();
+        tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let results = results.lock().unwrap().clone();
+        assert!(
+            results[1].starts_with("ERROR: a.txt changed after you last read it"),
+            "{results:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+    }
+
+    #[tokio::test]
+    async fn a_write_from_an_out_of_date_copy_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        let results = Arc::new(Mutex::new(Vec::<String>::new()));
+        let script = calls_in_turn(vec![
+            ("read", serde_json::json!({"path": "a.txt"})),
+            (
+                "write",
+                serde_json::json!({"path": "a.txt", "content": "one\nmine\n"}),
+            ),
+            ("read", serde_json::json!({"path": "a.txt"})),
+            (
+                "write",
+                serde_json::json!({"path": "a.txt", "content": "one\ntwo\nmine\n"}),
+            ),
+        ]);
+        let (other, record) = (file.clone(), Arc::clone(&results));
+        let provider = Arc::new(FnProvider(move |req: &ChatRequest| {
+            let done: Vec<String> = req
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::Tool)
+                .map(|m| m.content.clone())
+                .collect();
+            // Someone else adds a line after the model read the file.
+            if done.len() == 1 {
+                std::fs::write(&other, "one\ntwo\n").unwrap();
+            }
+            *record.lock().unwrap() = done;
+            script(req)
+        }));
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(crate::tools::ReadTool));
+        tools.register(Arc::new(crate::tools::WriteTool));
+        let (mut agent, _rx) =
+            scripted_agent(provider, tools, dir.path(), Mode::Turbo, Default::default());
+        assert_eq!(
+            agent.submit("add my line").await.unwrap().final_text,
+            "done"
+        );
+        let results = results.lock().unwrap().clone();
+        assert!(
+            results[1].starts_with(
+                "ERROR: a.txt changed after you last read it, so this write did NOT run"
+            ),
+            "{results:?}"
+        );
+        assert!(results[3].starts_with("wrote "), "{results:?}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "one\ntwo\nmine\n",
+            "the other line survived"
+        );
     }
 
     #[cfg(unix)]

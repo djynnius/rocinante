@@ -7,6 +7,7 @@ pub mod events;
 pub mod hooks;
 mod repeats;
 pub mod subagent;
+pub mod write_gate;
 
 pub(crate) use agent::one_shot_call;
 pub use agent::{

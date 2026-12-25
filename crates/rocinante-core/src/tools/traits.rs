@@ -34,6 +34,11 @@ pub struct ToolCtx {
     pub lsp: Option<Arc<crate::lsp::LspManager>>,
     /// Permission mode of the calling agent.
     pub mode: crate::config::Mode,
+    /// What the calling agent last saw of each file (stale `write`s).
+    pub seen: Arc<super::SeenFiles>,
+    /// The gate a writer this call starts takes: the shared one, or the
+    /// caller's delegates gate while the caller holds the shared one.
+    pub write_gate: Option<Arc<crate::agent::write_gate::WriteGate>>,
 }
 
 impl ToolCtx {
