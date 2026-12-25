@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.17.0] — 2026-12-25
+
+Crew members that change files now work in their own copies of the
+project, alongside the main agent and each other, and their changes are
+merged back when they finish, with fred settling lines both sides changed.
+
 ### Added
 
 - **Crew members work in their own copies of the project.** A member that
