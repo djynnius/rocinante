@@ -569,6 +569,11 @@ async fn event_loop(
                     current_cancel = Some(cancel.clone());
                     let _ = cmd_tx.send(DriverCmd::Verify { cancel }).await;
                 }
+                Effect::InitTrustNote => {
+                    if !rocinante_core::config::trust::is_trusted(&switcher.project_dir) {
+                        app.push_notice(rocinante_core::prompt::INIT_UNTRUSTED_NOTE);
+                    }
+                }
                 Effect::Trust => match rocinante_core::config::trust::trust(&switcher.project_dir) {
                     Ok(true) => app.push_notice(
                         "project trusted — restart rocinante to apply its config (providers, MCP, permissions…)",

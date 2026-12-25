@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `glob` and `grep` see dotfiles: `.eslintrc.json`, `.prettierrc`,
+  `.github/workflows/` and the like used to come back as "no files match",
+  which sent models the wrong way. They still skip `.git/`, what
+  `.gitignore` excludes (now honored outside a git repo too), and caches
+  such as `.venv/` unless asked for that folder. The `@` file list in the
+  TUI shows dotfiles too.
+
+### Changed
+
+- `.rocinante/PILOT.md` is read only in a trusted project, like AGENTS.md:
+  a cloned repo could ship one to steer the model. Until `/trust`, a
+  startup notice names it, and `/init` says the file it writes won't be
+  read yet.
+
 ## [1.14.0] — 2026-12-25
 
 Rocinante checks a small model's work itself: it runs the project's check

@@ -1164,7 +1164,10 @@ remain loadable.
 ## Memory
 
 - `.rocinante/PILOT.md` — project instructions, yours to edit, injected
-  every session. Create with `/init`. At startup Rocinante compares its
+  every session once the project is trusted (`/trust`): a cloned repo could
+  ship one to steer the model, so until then a startup notice says it was
+  skipped, and `/init` warns that the file it writes won't be read yet.
+  Create with `/init`. At startup Rocinante compares its
   age against the README and root build manifests (Cargo.toml,
   package.json, pyproject.toml, go.mod, Makefile, …) and shows a "may be
   stale — run /init to refresh" notice when the project has moved since it
@@ -1534,8 +1537,9 @@ When anything is dropped you get a startup notice listing it. If you trust the
 repo, run **`/trust`** (remembered per-project in `~/.rocinante/trust.toml`) and
 restart — the full config then applies. Your **user-wide**
 `~/.rocinante/config.toml` is always trusted; only project configs are gated.
-Trust also decides whether the project's `AGENTS.md` and `CLAUDE.md` are
-read, and whether the check after edits runs in normal mode.
+Trust also decides whether the project's `.rocinante/PILOT.md`, `AGENTS.md`
+and `CLAUDE.md` are read, and whether the check after edits runs in normal
+mode.
 
 ## Outside content (prompt injection)
 

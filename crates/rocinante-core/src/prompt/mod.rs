@@ -238,6 +238,9 @@ pub fn config_prompt(request: &str) -> String {
     }
 }
 
+/// Shown when `/init` runs in a project that isn't trusted.
+pub const INIT_UNTRUSTED_NOTE: &str = "This project isn't trusted, so the PILOT.md that /init writes won't be read at startup. Run /trust if it's yours (restart after).";
+
 /// The canned task submitted by `/init`.
 pub fn init_prompt() -> &'static str {
     "Explore this project: read the README if present, the build manifests, the directory layout, and skim key source files. Then write the file .rocinante/PILOT.md — a concise guide for an AI coding agent working here. Use exactly these sections: a 2-3 sentence description of what the project is; build/test/run commands; an architecture map (main directories/modules and their roles); project conventions worth knowing. Keep it under 60 lines. If .rocinante/PILOT.md already exists, read it first and update it rather than rewriting from scratch."

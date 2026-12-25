@@ -2,7 +2,6 @@ use async_trait::async_trait;
 use grep_regex::RegexMatcher;
 use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
-use ignore::WalkBuilder;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -31,7 +30,7 @@ impl Tool for GrepTool {
         "grep"
     }
     fn description(&self) -> &'static str {
-        "Search file contents with a regex. Respects .gitignore. Returns file:line matches."
+        "Search file contents with a regex. Sees dotfiles; skips .git and what .gitignore excludes. Returns file:line matches."
     }
     fn schema(&self) -> serde_json::Value {
         json!({
@@ -103,7 +102,7 @@ fn search(
         .build();
 
     let mut hits: Vec<String> = Vec::new();
-    for entry in WalkBuilder::new(root).hidden(true).build() {
+    for entry in super::glob::project_walk(root) {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -145,4 +144,21 @@ fn search(
         out.push_str("\n[result capped at 500 matches — narrow the pattern]");
     }
     Ok(ToolOutput::ok(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::glob::tests::{ctx, dotfile_project};
+
+    #[tokio::test]
+    async fn dotfiles_are_searched_but_git_and_ignored_folders_are_not() {
+        let dir = dotfile_project();
+        let out = GrepTool
+            .run(json!({ "pattern": "no-unused-vars" }), &ctx(dir.path()))
+            .await
+            .content;
+        assert!(out.starts_with(".eslintrc.json:1:"), "{out}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+    }
 }

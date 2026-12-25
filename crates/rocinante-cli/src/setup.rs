@@ -286,14 +286,18 @@ pub async fn build(
         Arc::new(config.clone()),
         cwd.clone(),
     )));
+    // PILOT.md, AGENTS.md and friends are read only in a trusted project:
+    // a cloned repo can ship any of them to steer the model.
+    let mut unread: Vec<String> = Vec::new();
     if let Some(pilot) = load_pilot(&cwd) {
-        let section = prompt::pilot_section(&pilot);
-        breakdown.pilot = estimate_text(&section);
-        system_prompt.push_str(&section);
+        if config.project_trusted {
+            let section = prompt::pilot_section(&pilot);
+            breakdown.pilot = estimate_text(&section);
+            system_prompt.push_str(&section);
+        } else {
+            unread.push("PILOT.md".into());
+        }
     }
-    // AGENTS.md and friends: read only in a trusted project, since a cloned
-    // repo's instructions could steer the model.
-    let mut instructions_notice = None;
     match load_instruction_files(
         &cwd,
         &config.defaults.instruction_files,
@@ -311,19 +315,10 @@ pub async fn build(
                 .collect::<Vec<_>>()
                 .join(", ");
         }
-        InstructionFiles::Untrusted(names) => {
-            let (them, these) = if names.len() == 1 {
-                ("it", names[0].clone())
-            } else {
-                ("them", names.join(" and "))
-            };
-            instructions_notice = Some(format!(
-                "{these} not read: this project isn't trusted, and a cloned repo's instructions \
-                 could steer the model. Run /trust to read {them} (restart after)."
-            ));
-        }
+        InstructionFiles::Untrusted(names) => unread.extend(names),
         InstructionFiles::None => {}
     }
+    let instructions_notice = untrusted_instructions_notice(&unread);
     // Global learned rules/preferences, injected in full (small, must be
     // followed every turn). Before BRAINBOX so a project `/clear --all`
     // leaves them intact.
@@ -580,7 +575,11 @@ pub async fn build(
         },
     };
 
-    let pilot_stale = pilot_staleness(&cwd);
+    // No point calling a PILOT.md stale when it isn't read.
+    let pilot_stale = config
+        .project_trusted
+        .then(|| pilot_staleness(&cwd))
+        .flatten();
     let trust_notice = (!config.untrusted_stripped.is_empty()).then(|| {
         format!(
             "this project's config set {} — ignored because the project isn't trusted. Run /trust to allow them (restart after).",
@@ -754,6 +753,20 @@ fn load_instruction_files(
     InstructionFiles::Read(read)
 }
 
+/// The startup notice for project instructions left unread because the
+/// project isn't trusted.
+fn untrusted_instructions_notice(names: &[String]) -> Option<String> {
+    let (these, them) = match names {
+        [] => return None,
+        [one] => (one.clone(), "it"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "them"),
+    };
+    Some(format!(
+        "{these} not read: this project isn't trusted, and a cloned repo's instructions \
+         could steer the model. Run /trust to read {them} (restart after)."
+    ))
+}
+
 /// Read `.rocinante/PILOT.md` for system-prompt injection, capped so a
 /// runaway file can't eat the context budget.
 fn load_pilot(cwd: &std::path::Path) -> Option<String> {
@@ -856,6 +869,24 @@ mod tests {
             files[0]
                 .1
                 .ends_with("[AGENTS.md is cut short here; read the file for the rest]")
+        );
+    }
+
+    #[test]
+    fn the_untrusted_notice_names_every_file_left_unread() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(untrusted_instructions_notice(&[]), None);
+        let one = untrusted_instructions_notice(&names(&["PILOT.md"])).unwrap();
+        assert!(
+            one.starts_with("PILOT.md not read: ") && one.contains("to read it "),
+            "{one}"
+        );
+        let three =
+            untrusted_instructions_notice(&names(&["PILOT.md", "AGENTS.md", "CLAUDE.md"])).unwrap();
+        assert!(
+            three.starts_with("PILOT.md, AGENTS.md and CLAUDE.md not read: ")
+                && three.contains("to read them "),
+            "{three}"
         );
     }
 

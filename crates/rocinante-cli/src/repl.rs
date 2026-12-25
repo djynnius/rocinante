@@ -316,6 +316,12 @@ pub async fn run(
                 continue;
             }
             "/init" => {
+                if !rocinante_core::config::trust::is_trusted(&cwd) {
+                    println!(
+                        "\x1b[33m{}\x1b[0m",
+                        rocinante_core::prompt::INIT_UNTRUSTED_NOTE
+                    );
+                }
                 if let Err(e) = agent.submit(rocinante_core::prompt::init_prompt()).await {
                     eprintln!("\x1b[31merror: {e}\x1b[0m");
                 }

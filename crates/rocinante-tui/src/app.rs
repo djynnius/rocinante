@@ -757,6 +757,9 @@ pub enum Effect {
     },
     /// `/trust`: mark this project's config as trusted.
     Trust,
+    /// `/init` is about to run: warn if the project isn't trusted, since
+    /// its PILOT.md then won't be read.
+    InitTrustNote,
     /// `/context`: open the context-usage dashboard.
     OpenContextDashboard,
     /// `/scrutiny …`: change review settings.
@@ -2902,9 +2905,10 @@ impl App {
                     ))];
                 }
                 if text == "/init" {
-                    return vec![Effect::Submit(
-                        rocinante_core::prompt::init_prompt().to_string(),
-                    )];
+                    return vec![
+                        Effect::InitTrustNote,
+                        Effect::Submit(rocinante_core::prompt::init_prompt().to_string()),
+                    ];
                 }
                 if text == "/commit" {
                     return vec![Effect::Submit(
@@ -5191,6 +5195,19 @@ mod tests {
         let mut a = app();
         type_str(&mut a, "/trust");
         assert_eq!(a.update(key(KeyCode::Enter)), vec![Effect::Trust]);
+    }
+
+    #[test]
+    fn slash_init_checks_trust_before_it_runs() {
+        let mut a = app();
+        type_str(&mut a, "/init");
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            vec![
+                Effect::InitTrustNote,
+                Effect::Submit(rocinante_core::prompt::init_prompt().to_string())
+            ]
+        );
     }
 
     #[test]
