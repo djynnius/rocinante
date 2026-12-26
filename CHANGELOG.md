@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.18.0] — 2026-12-25
+
+One-off subagents (`[crew] persistent = false`) that change files now work
+in their own copies of the project, as crew members do, and their changes
+are merged back when they finish.
+
 ### Added
 
 - One-off subagents (`[crew] persistent = false`) that change files now
