@@ -219,24 +219,25 @@ pub async fn build(
             Arc::clone(&main_model),
             Arc::clone(&subagent_model),
         );
-        if let Some(crew) = &crew {
-            task = task.with_crew(Arc::clone(crew));
-        }
+        // Writers work in their own copies of the project: the crew's
+        // members, or each one-off subagent when there is no crew.
+        task = match &crew {
+            Some(crew) => task.with_crew(Arc::clone(crew)),
+            None => task.with_own_copies(),
+        };
         write_gate = Some(task.write_gate());
         let task = Arc::new(task);
         tools.register(Arc::clone(&task) as Arc<dyn rocinante_core::tools::Tool>);
         // Decisions go to fred through `task`, so `decide` needs both.
         if config.agents.contains_key(rocinante_core::config::FRED) {
             let decide = Arc::new(rocinante_core::agent::decide::DecideTool::new(
-                task,
+                Arc::clone(&task),
                 Arc::clone(&shared_config),
             ));
             tools.register(Arc::clone(&decide) as Arc<dyn rocinante_core::tools::Tool>);
-            // fred also settles lines a crew member's copy and the project
-            // both changed.
-            if let Some(crew) = &crew {
-                crew.set_decider(&decide);
-            }
+            // fred also settles lines a writer's copy and the project both
+            // changed (the crew shares the task tool's copies).
+            task.set_decider(&decide);
             decider = Some(decide);
         }
     }

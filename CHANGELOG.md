@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- One-off subagents (`[crew] persistent = false`) that change files now
+  work in their own copies of the project too, as crew members do: each
+  `task` call gets its own copy, works alongside the main agent and other
+  subagents, and its changes are merged back when it finishes, with fred
+  settling lines both sides changed. They used to take turns changing the
+  project for their whole task.
+
 ## [1.17.1] — 2026-12-25
 
 A call stopped before it ran, by a deny rule, a hook or your "no", now

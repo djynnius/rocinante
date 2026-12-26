@@ -12,7 +12,7 @@
 
 mod copy;
 mod merge;
-mod own_copy;
+pub(crate) mod own_copy;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -224,6 +224,11 @@ impl CrewManager {
         if let Some(copies) = &self.copies {
             copies.set_decider(decider);
         }
+    }
+
+    /// Where writers' own copies go, for one-off subagents to share.
+    pub(crate) fn copies(&self) -> Option<Arc<Copies>> {
+        self.copies.clone()
     }
 
     /// Profile names a user may address with `@name`.
@@ -1072,7 +1077,7 @@ pub fn with_reports(reports: Vec<(String, String)>, input: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use rocinante_providers::{
@@ -1298,8 +1303,8 @@ mod tests {
     /// the ask. Asked to make its change again, it edits instead, as
     /// `redo: old=>new` says. Then it says "done". Keeps every ask it got.
     #[derive(Default)]
-    struct Writing {
-        asks: Mutex<Vec<String>>,
+    pub(crate) struct Writing {
+        pub(crate) asks: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -1412,7 +1417,7 @@ mod tests {
 
     /// A project with `notes.txt`, the folder its copies go in, and whether
     /// this filesystem clones (always on macOS: there the tests run).
-    fn notes_project(notes: &str) -> Option<(tempfile::TempDir, PathBuf, PathBuf)> {
+    pub(crate) fn notes_project(notes: &str) -> Option<(tempfile::TempDir, PathBuf, PathBuf)> {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -1426,7 +1431,7 @@ mod tests {
         Some((tmp, project, root))
     }
 
-    fn notes(project: &std::path::Path) -> String {
+    pub(crate) fn notes(project: &std::path::Path) -> String {
         std::fs::read_to_string(project.join("notes.txt")).unwrap()
     }
 

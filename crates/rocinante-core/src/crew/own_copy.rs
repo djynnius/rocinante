@@ -1,4 +1,5 @@
-//! A writer's job in its own copy of the project (`[crew] copies`). The
+//! A writer's job in its own copy of the project (`[crew] copies`): a crew
+//! member's, or a one-off subagent's (`[crew] persistent = false`). The
 //! work runs alongside everyone else's, and only bringing the changes into
 //! the project takes the write gate. Changes made in the project meanwhile
 //! are combined with the member's by a three-way merge. Where both changed
@@ -17,6 +18,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use super::copy::{Brought, Kept, Landed, ProjectCopy, cannot_clone};
 use super::merge::{self, Clash, Keep};
@@ -26,7 +28,8 @@ use super::{
 use crate::agent::Agent;
 use crate::agent::checks;
 use crate::agent::decide::{DecideTool, Kind, Question};
-use crate::agent::events::{AgentEvent, EventSender, MemberStatus};
+use crate::agent::events::{AgentEvent, EventSender, MemberStatus, ReplyRouter};
+use crate::agent::subagent::write_wait_text;
 use crate::agent::write_gate::{WriteGate, WriteHold};
 use crate::config::{Config, FRED, Mode};
 use crate::tools::ToolCtx;
@@ -84,6 +87,222 @@ impl Copies {
     fn decider(&self) -> Option<Arc<DecideTool>> {
         self.decider.get().and_then(Weak::upgrade)
     }
+
+    /// A copy of `project` here, as `folder`. A failure that will last (the
+    /// filesystem can't clone, the project is too big) turns copies off:
+    /// the error, and whether it lasts.
+    async fn make(&self, folder: String, project: &Path) -> Result<ProjectCopy, (io::Error, bool)> {
+        let dir = self.root.join(folder);
+        let from = project.to_path_buf();
+        let made = tokio::task::spawn_blocking(move || ProjectCopy::make(&from, &dir))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+        made.map_err(|e| {
+            let lasting = cannot_clone(&e);
+            if lasting {
+                self.off.store(true, Ordering::SeqCst);
+            }
+            (e, lasting)
+        })
+    }
+}
+
+/// Who brings a copy's changes into the project, a crew member or a
+/// one-off subagent: what settling them needs from each.
+pub(crate) trait Bringer {
+    /// As the report and fred's questions name it.
+    fn name(&self) -> &str;
+    fn config(&self) -> &Config;
+    fn decider(&self) -> Option<Arc<DecideTool>>;
+    /// What `decide` runs with.
+    fn fred_ctx(&self) -> ToolCtx;
+    /// Show it at `step`.
+    fn working(&self, step: &str);
+    /// Stopped or cancelled.
+    fn dropped(&self) -> bool;
+    /// A turn of its agent on `prompt`.
+    async fn redo(&self, agent: &mut Agent, prompt: &str);
+    /// Its agent's check over `files`: the checks still failing.
+    async fn recheck(&self, agent: &mut Agent, files: BTreeSet<PathBuf>) -> Option<String>;
+}
+
+/// A crew member at its job.
+struct Member<'a> {
+    ctx: &'a MemberRun,
+    job: &'a Job,
+}
+
+impl Bringer for Member<'_> {
+    fn name(&self) -> &str {
+        &self.ctx.shared.name
+    }
+
+    fn config(&self) -> &Config {
+        &self.ctx.config
+    }
+
+    fn decider(&self) -> Option<Arc<DecideTool>> {
+        self.ctx.copies.as_ref().and_then(|c| c.decider())
+    }
+
+    fn fred_ctx(&self) -> ToolCtx {
+        fred_ctx(
+            &self.ctx.project,
+            &self.ctx.router,
+            self.job.cancel.clone().unwrap_or_default(),
+        )
+    }
+
+    fn working(&self, step: &str) {
+        working(self.ctx, self.job, step);
+    }
+
+    fn dropped(&self) -> bool {
+        job_dropped(self.ctx, self.job)
+    }
+
+    async fn redo(&self, agent: &mut Agent, prompt: &str) {
+        let (ctx, job) = (self.ctx, self.job);
+        let _ = run_job(
+            agent,
+            ctx,
+            prompt,
+            job.progress.clone(),
+            job.cancel.as_ref(),
+        )
+        .await;
+    }
+
+    async fn recheck(&self, agent: &mut Agent, files: BTreeSet<PathBuf>) -> Option<String> {
+        // Outside a job's turn the member's events reach no task card.
+        let shared = &self.ctx.shared;
+        shared.in_turn.store(true, Ordering::SeqCst);
+        *shared.sink.lock().unwrap() = self.job.progress.clone();
+        let failing = recheck_cancellable(agent, files, self.job.cancel.as_ref()).await;
+        *shared.sink.lock().unwrap() = None;
+        shared.in_turn.store(false, Ordering::SeqCst);
+        failing
+    }
+}
+
+/// A one-off subagent (`task` without a crew) at its task. Its events
+/// already reach its task card.
+pub(crate) struct Once<'a> {
+    pub name: &'a str,
+    pub config: &'a Config,
+    pub copies: &'a Copies,
+    /// The delegating call's: its folder is the project.
+    pub ctx: &'a ToolCtx,
+    /// Its task card.
+    pub tag: &'a str,
+}
+
+impl Once<'_> {
+    /// Its own copy of the project; None when one can't be made (it was
+    /// told why, and takes turns).
+    pub(crate) async fn copy(&self) -> Option<ProjectCopy> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let folder = format!("{}-{}-{}", std::process::id(), self.name, &id[..8]);
+        match self.copies.make(folder, &self.ctx.cwd).await {
+            Ok(copy) => Some(copy),
+            Err((e, lasting)) => {
+                self.ctx.events.send(AgentEvent::Notice {
+                    message: format!(
+                        "{} can't work in its own copy of the project ({e}), so it takes turns \
+                         changing the project itself{}.",
+                        self.name,
+                        if lasting {
+                            ", and so do the subagents after it"
+                        } else {
+                            ""
+                        }
+                    ),
+                });
+                None
+            }
+        }
+    }
+
+    /// Bring `copy`'s changes in under `gate` once it is free, and settle
+    /// them: what became of them, for the reply. Err when the task was
+    /// cancelled first.
+    pub(crate) async fn bring_in(
+        &self,
+        agent: &mut Agent,
+        copy: ProjectCopy,
+        asked: &str,
+        gate: &Arc<WriteGate>,
+    ) -> Result<String, String> {
+        let (copy, mine) = blocking(copy, |c| c.mine()).await;
+        match mine {
+            Ok(mine) if mine.is_empty() => {
+                copy.discard();
+                return Ok(String::new());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                copy.discard();
+                return Ok(format!("Its changes could not be read from its copy: {e}."));
+            }
+        }
+        let wait = gate.hold(self.name, |holder| {
+            self.ctx.events.send(AgentEvent::ToolProgress {
+                call_id: self.tag.to_string(),
+                chunk: write_wait_text(holder),
+            });
+        });
+        let hold = tokio::select! {
+            hold = wait => hold,
+            () = self.ctx.cancel.cancelled() => {
+                copy.discard();
+                return Err(
+                    "subagent cancelled before its changes were brought into the project".into(),
+                );
+            }
+        };
+        Ok(settle(agent, self, copy, asked, &hold).await)
+    }
+}
+
+impl Bringer for Once<'_> {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn config(&self) -> &Config {
+        self.config
+    }
+
+    fn decider(&self) -> Option<Arc<DecideTool>> {
+        self.copies.decider()
+    }
+
+    fn fred_ctx(&self) -> ToolCtx {
+        fred_ctx(&self.ctx.cwd, &self.ctx.router, self.ctx.cancel.clone())
+    }
+
+    fn working(&self, step: &str) {
+        self.ctx.events.send(AgentEvent::ToolProgress {
+            call_id: self.tag.to_string(),
+            chunk: format!("{step}\n"),
+        });
+    }
+
+    fn dropped(&self) -> bool {
+        self.ctx.cancel.is_cancelled()
+    }
+
+    async fn redo(&self, agent: &mut Agent, prompt: &str) {
+        let interrupter = agent.interrupter();
+        tokio::select! {
+            _ = agent.submit(prompt) => {}
+            () = self.ctx.cancel.cancelled() => interrupter.interrupt(),
+        }
+    }
+
+    async fn recheck(&self, agent: &mut Agent, files: BTreeSet<PathBuf>) -> Option<String> {
+        recheck_cancellable(agent, files, Some(&self.ctx.cancel)).await
+    }
 }
 
 /// Remove copies left by sessions that ended without cleaning up (a crash,
@@ -133,18 +352,10 @@ pub(super) async fn run(
     };
     let name = ctx.shared.name.clone();
     let project = ctx.project.clone();
-    let dir = copies.root.join(format!("{}-{name}", std::process::id()));
-    let from = project.clone();
-    let made = tokio::task::spawn_blocking(move || ProjectCopy::make(&from, &dir))
-        .await
-        .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
-    let copy = match made {
+    let folder = format!("{}-{name}", std::process::id());
+    let copy = match copies.make(folder, &project).await {
         Ok(copy) => copy,
-        Err(e) => {
-            let lasting = cannot_clone(&e);
-            if lasting {
-                copies.off.store(true, Ordering::SeqCst);
-            }
+        Err((e, lasting)) => {
             ctx.frontend.send(AgentEvent::Notice {
                 message: format!(
                     "{name} can't work in its own copy of the project ({e}), so it takes turns \
@@ -164,11 +375,7 @@ pub(super) async fn run(
     agent.set_cwd(work.clone());
     *ctx.shared.shown_as.lock().unwrap() = Some((work.clone(), project.clone()));
     let asked = job.msg.text.clone();
-    job.msg.text = format!(
-        "{}\n\n{}",
-        copy_note(&work),
-        swap_root(&job.msg.text, &project, &work)
-    );
+    job.msg.text = in_copy_terms(&job.msg.text, &project, &work);
     let result = work_on(agent, ctx, &mut job)
         .await
         .map(|t| swap_root(&t, &work, &project));
@@ -202,7 +409,7 @@ pub(super) async fn run(
         );
         return next;
     };
-    let report = settle(agent, ctx, &job, copy, &asked, &hold).await;
+    let report = settle(agent, &Member { ctx, job: &job }, copy, &asked, &hold).await;
     drop(hold);
     finish(ctx, job, with_report(result, &report));
     next
@@ -210,7 +417,7 @@ pub(super) async fn run(
 
 /// `event` as the user should see it: paths in the member's copy name the
 /// project's files.
-pub(super) fn in_project_terms(event: AgentEvent, work: &Path, project: &Path) -> AgentEvent {
+pub(crate) fn in_project_terms(event: AgentEvent, work: &Path, project: &Path) -> AgentEvent {
     match event {
         AgentEvent::ToolCallStarted {
             call_id,
@@ -236,6 +443,17 @@ pub(super) fn in_project_terms(event: AgentEvent, work: &Path, project: &Path) -
         },
         AgentEvent::Notice { message } => AgentEvent::Notice {
             message: swap_root(&message, work, project),
+        },
+        AgentEvent::PermissionRequested {
+            request_id,
+            summary,
+            tool_name,
+            detail,
+        } => AgentEvent::PermissionRequested {
+            request_id,
+            summary: swap_root(&summary, work, project),
+            tool_name,
+            detail: detail.map(|d| swap_root(&d, work, project)),
         },
         other => other,
     }
@@ -267,6 +485,12 @@ async fn hold_to_bring_in(
     }
 }
 
+/// A job for `project` as an agent working in its copy `work` gets it: what
+/// the copy is for, then the job with its paths pointed into the copy.
+pub(crate) fn in_copy_terms(job: &str, project: &Path, work: &Path) -> String {
+    format!("{}\n\n{}", copy_note(work), swap_root(job, project, work))
+}
+
 /// What to tell the member about its copy, ahead of the job.
 fn copy_note(work: &Path) -> String {
     format!(
@@ -280,7 +504,7 @@ fn copy_note(work: &Path) -> String {
 }
 
 /// `text` with paths under `from` pointed under `to`.
-fn swap_root(text: &str, from: &Path, to: &Path) -> String {
+pub(crate) fn swap_root(text: &str, from: &Path, to: &Path) -> String {
     let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
     if from.is_empty() {
         return text.to_string();
@@ -302,7 +526,8 @@ fn swap_root(text: &str, from: &Path, to: &Path) -> String {
     out
 }
 
-fn with_report(result: Result<String, String>, report: &str) -> Result<String, String> {
+/// `result` with what became of the changes after it.
+pub(crate) fn with_report(result: Result<String, String>, report: &str) -> Result<String, String> {
     if report.is_empty() {
         return result;
     }
@@ -324,7 +549,7 @@ async fn blocking<T: Send + 'static>(
         (copy, out)
     })
     .await
-    .expect("work on a crew member's copy panicked")
+    .expect("work on an agent's copy panicked")
 }
 
 /// A change of the member's that didn't go in as it was.
@@ -417,14 +642,13 @@ impl Report {
 /// became of the changes, for the reply.
 async fn settle(
     agent: &mut Agent,
-    ctx: &MemberRun,
-    job: &Job,
+    who: &impl Bringer,
     copy: ProjectCopy,
     asked: &str,
     _hold: &WriteHold,
 ) -> String {
-    let name = ctx.shared.name.clone();
-    working(ctx, job, "bringing its changes into the project");
+    let name = who.name().to_string();
+    who.working("bringing its changes into the project");
     let (copy, first) = blocking(copy, |c| {
         let others = c.others()?;
         let brought = c.bring_in(&c.mine()?)?;
@@ -440,7 +664,7 @@ async fn settle(
     };
     let mut report = Report::default();
     report.land(&brought.landed);
-    let (writes, redo) = settle_clashes(ctx, job, asked, &brought, &mut report).await;
+    let (writes, redo) = settle_clashes(who, asked, &brought, &mut report).await;
     let (mut copy, wrote) = blocking(copy, move |c| {
         writes.iter().try_for_each(|(rel, text)| c.write(rel, text))
     })
@@ -456,7 +680,8 @@ async fn settle(
         .map(|(rel, _)| rel.clone())
         .chain(brought.clashes.iter().map(|(rel, _)| rel.clone()))
         .collect();
-    let recheck = !others.is_empty() && checks_overlap(&ctx.config, copy.work(), &touched, &others);
+    let recheck =
+        !others.is_empty() && checks_overlap(who.config(), copy.work(), &touched, &others);
     if redo.is_empty() && !recheck {
         copy.discard();
         return report.render(&name);
@@ -475,24 +700,13 @@ async fn settle(
         return report.render(&name);
     }
     if !redo.is_empty() {
-        working(ctx, job, "redoing changes that clashed");
-        let _ = run_job(
-            agent,
-            ctx,
-            &redo_prompt(&redo),
-            job.progress.clone(),
-            job.cancel.as_ref(),
-        )
-        .await;
+        who.working("redoing changes that clashed");
+        who.redo(agent, &redo_prompt(&redo)).await;
     }
-    if recheck && !job_dropped(ctx, job) {
-        working(ctx, job, "checking the combined files");
+    if recheck && !who.dropped() {
+        who.working("checking the combined files");
         let files = touched.iter().map(|rel| copy.work().join(rel)).collect();
-        ctx.shared.in_turn.store(true, Ordering::SeqCst);
-        *ctx.shared.sink.lock().unwrap() = job.progress.clone();
-        report.failing = recheck_cancellable(agent, files, job).await;
-        *ctx.shared.sink.lock().unwrap() = None;
-        ctx.shared.in_turn.store(false, Ordering::SeqCst);
+        report.failing = who.recheck(agent, files).await;
     }
     let second;
     (copy, second) = blocking(copy, |c| c.bring_in(&c.mine()?)).await;
@@ -547,17 +761,17 @@ fn working(ctx: &MemberRun, job: &Job, step: &str) {
     }
 }
 
-/// The member's check over `files`, stopped with its job.
+/// The agent's check over `files`, stopped with its job.
 async fn recheck_cancellable(
     agent: &mut Agent,
     files: BTreeSet<PathBuf>,
-    job: &Job,
+    cancel: Option<&CancellationToken>,
 ) -> Option<String> {
     let interrupter = agent.interrupter();
     let check = agent.recheck(files);
     tokio::pin!(check);
     let cancelled = async {
-        match &job.cancel {
+        match cancel {
             Some(c) => c.cancelled().await,
             None => std::future::pending().await,
         }
@@ -647,13 +861,12 @@ impl Choices {
 /// member: clashes fred handed back or didn't answer, and whole files only
 /// one version of could stay.
 async fn settle_clashes(
-    ctx: &MemberRun,
-    job: &Job,
+    who: &impl Bringer,
     asked: &str,
     brought: &Brought,
     report: &mut Report,
 ) -> (Vec<(PathBuf, String)>, Vec<Redo>) {
-    let name = ctx.shared.name.clone();
+    let name = who.name().to_string();
     let choices = Choices::new(&name);
     let mut questions = Vec::new();
     let mut asked_about = Vec::new();
@@ -673,18 +886,13 @@ async fn settle_clashes(
         .iter()
         .map(|(_, pieces)| vec![None; merge::clashes(pieces).len()])
         .collect();
-    let decider = ctx.copies.as_ref().and_then(|c| c.decider());
-    if let Some(decider) = decider.filter(|_| !questions.is_empty()) {
-        working(
-            ctx,
-            job,
-            &format!("{FRED} settles lines that changed on both sides"),
-        );
+    if let Some(decider) = who.decider().filter(|_| !questions.is_empty()) {
+        who.working(&format!("{FRED} settles lines that changed on both sides"));
         let context = format!(
             "{name} was asked: {}",
             asked.chars().take(800).collect::<String>()
         );
-        let tool_ctx = fred_ctx(ctx, job);
+        let tool_ctx = who.fred_ctx();
         let picks = tokio::time::timeout(
             FRED_TIMEOUT,
             decider.picks(&questions, Some(&context), &tool_ctx),
@@ -740,14 +948,14 @@ fn question(name: &str, rel: &Path, clash: &Clash) -> Option<String> {
 }
 
 /// What `decide` runs with: fred is reached as the main agent reaches him.
-fn fred_ctx(ctx: &MemberRun, job: &Job) -> ToolCtx {
+fn fred_ctx(project: &Path, router: &Arc<ReplyRouter>, cancel: CancellationToken) -> ToolCtx {
     let (events, _) = broadcast::channel(16);
     ToolCtx {
-        cwd: ctx.project.clone(),
+        cwd: project.to_path_buf(),
         events: EventSender::new(events),
-        cancel: job.cancel.clone().unwrap_or_default(),
+        cancel,
         depth: 0,
-        router: Arc::clone(&ctx.router),
+        router: Arc::clone(router),
         lsp: None,
         mode: Mode::Normal,
         seen: Default::default(),

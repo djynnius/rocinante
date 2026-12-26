@@ -769,7 +769,7 @@ show = "badge"            # hidden | badge | findings
 [crew]                    # see Subagents
 persistent = true         # task delegations go to long-lived members
 max_idle = "30m"          # a member idle this long drops its context
-copies = true             # members that change files work in their own copy of the project
+copies = true             # agents that change files work in their own copy of the project
 
 [decisions]               # see Decisions
 # model = "local/kev-4b"  # a decision GGUF, typesafe/jev-latest, or any chat model; unset = the session's model
@@ -868,7 +868,7 @@ parallel fan-out, `✓` after finishing this turn — and disappear when idle.
 Permission asks bubble up tagged with the agent name (in auto and turbo the
 crew follows your mode, so they don't ask). Multiple read-only
 delegations issued together run in parallel, and the residency gate stops
-two big local models from thrashing (below). Crew members that change files
+two big local models from thrashing (below). Subagents that change files
 work in their own copies of the project, so they work in parallel too
 (next section).
 
@@ -876,7 +876,10 @@ work in their own copies of the project, so they work in parallel too
 
 A crew member whose tools can change files (`edit`, `write` or `bash`) works
 in its own copy of the project, so it works alongside the main agent and the
-rest of the crew instead of waiting for them. The copy holds the whole
+rest of the crew instead of waiting for them. So does a one-off subagent
+(`[crew] persistent = false`): each `task` call gets a copy of its own, so two
+delegations to the same profile at once work side by side, and everything
+below holds for it too. The copy holds the whole
 project, `.git` and build output included, so builds, tests and git work
 there as they do in the project. It is a clone: it shares the files' data
 with the project until one side changes a file, so making it takes a second
@@ -916,8 +919,8 @@ not to commit.
 Copies need a filesystem that can clone files: APFS on macOS, Btrfs or XFS
 on Linux. On other filesystems (most Windows drives, ext4 on Linux), in a
 project of more than 50,000 files, or with `[crew] copies = false`, crew
-members take turns changing the project itself instead. One-off subagents
-(`[crew] persistent = false`) always take turns.
+members and one-off subagents take turns changing the project itself
+instead.
 
 ### Taking turns with files
 
@@ -926,8 +929,8 @@ over another's work or runs the checks on a change someone else is halfway
 through. The main agent takes the turn at its first edit or command that
 actually runs, so a turn that only reads and answers blocks nobody, and an
 edit you deny doesn't count. It then holds it until the turn ends, checks
-and hooks included. A crew member takes it to bring its changes in, or,
-where there are no copies, for its whole job. Whoever comes next waits and
+and hooks included. A crew member or one-off subagent takes it to bring its
+changes in, or, where there are no copies, for its whole job. Whoever comes next waits and
 says for whom: `main waits for camina to finish changing files` as a notice,
 `⏳ waits for main` in the crew pane's roster and on a task card.
 

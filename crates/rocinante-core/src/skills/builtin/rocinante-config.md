@@ -215,7 +215,7 @@ For a cloud provider (openai, anthropic, gemini, bedrock) the key is `concurrenc
 [crew]
 persistent = true            # false = a fresh subagent per task call
 max_idle = "30m"             # forms like 30m, 2h
-copies = true                # false = members that change files take turns in the project
+copies = true                # false = agents that change files take turns in the project
 ```
 
 **Decisions** (the model that makes decisions, and how many questions it gets at once):
