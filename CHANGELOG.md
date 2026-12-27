@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.0] — 2026-12-27
+
+holden and naomi can search the web and read pages, so you can ask holden a
+question that needs the web in the crew pane (`@holden …`) while the main
+agent works. `/collaboration` opens the crew pane.
+
 ### Added
 
 - `web_search` and `web_fetch`: read-only tools for searching the web
