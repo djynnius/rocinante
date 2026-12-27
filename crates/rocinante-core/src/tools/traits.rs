@@ -60,6 +60,9 @@ pub struct ToolOutput {
     /// Pictures for the model (a browser screenshot); models that can't see
     /// get a note instead.
     pub images: Vec<rocinante_providers::Image>,
+    /// Where outside content in this result came from when the tool can't
+    /// say before it runs: a subagent that read some. Fenced like a page.
+    pub outside: Option<String>,
 }
 
 impl ToolOutput {
@@ -68,6 +71,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: false,
             images: Vec::new(),
+            outside: None,
         }
     }
     pub fn error(content: impl Into<String>) -> Self {
@@ -75,7 +79,13 @@ impl ToolOutput {
             content: content.into(),
             is_error: true,
             images: Vec::new(),
+            outside: None,
         }
+    }
+    /// A result holding outside content from `source`.
+    pub fn with_outside(mut self, source: Option<String>) -> Self {
+        self.outside = source;
+        self
     }
     /// A result with a picture attached.
     pub fn with_image(mut self, image: rocinante_providers::Image) -> Self {

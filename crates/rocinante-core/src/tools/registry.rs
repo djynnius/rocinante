@@ -23,6 +23,24 @@ impl ToolRegistry {
         r
     }
 
+    /// What a subagent profile's `tools` list picks from: the core tools
+    /// and the web (`web_search`, `web_fetch`), which the main agent goes
+    /// without (it has `bash`).
+    pub fn for_profiles() -> Self {
+        let mut r = Self::core();
+        r.register(Arc::new(super::WebSearchTool));
+        r.register(Arc::new(super::WebFetchTool));
+        r
+    }
+
+    /// Whether any of these tools can change files, run commands or start
+    /// agents that might.
+    pub fn can_change_things(&self) -> bool {
+        self.tools
+            .values()
+            .any(|t| !matches!(t.kind(), super::ToolKind::ReadOnly))
+    }
+
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         self.tools.insert(tool.name(), tool);
     }

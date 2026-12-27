@@ -2955,7 +2955,9 @@ impl App {
                     }
                     return vec![];
                 }
-                if let Some(rest) = text.strip_prefix("/collaborate")
+                if let Some(rest) = text
+                    .strip_prefix("/collaborate")
+                    .or_else(|| text.strip_prefix("/collaboration"))
                     && (rest.is_empty() || rest.starts_with(char::is_whitespace))
                 {
                     match rest.trim() {
@@ -5869,6 +5871,10 @@ mod tests {
         submit(&mut a, "/pane context");
         assert_eq!(a.right_pane, RightPane::Context);
         submit(&mut a, "/collaborate off");
+        assert_eq!(a.right_pane, RightPane::Status);
+        submit(&mut a, "/collaboration");
+        assert_eq!(a.right_pane, RightPane::Collaborate, "the other name");
+        submit(&mut a, "/collaboration off");
         assert_eq!(a.right_pane, RightPane::Status);
         submit(&mut a, "/pane collaborate");
         // Esc cancels a running turn first and leaves the pane alone.

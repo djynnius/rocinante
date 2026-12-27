@@ -7,6 +7,7 @@ mod registry;
 pub mod repair;
 mod seen;
 mod traits;
+pub(crate) mod web;
 mod write;
 
 pub use bash::BashTool;
@@ -18,4 +19,5 @@ pub use read::ReadTool;
 pub use registry::ToolRegistry;
 pub use seen::SeenFiles;
 pub use traits::{Tool, ToolCtx, ToolKind, ToolOutput, render_diff, truncate_output};
+pub use web::{WebFetchTool, WebSearchTool};
 pub use write::WriteTool;

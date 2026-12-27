@@ -416,7 +416,7 @@ pub async fn run(
                 }
                 continue;
             }
-            "/pane" | "/collaborate" => {
+            "/pane" | "/collaborate" | "/collaboration" => {
                 println!("panes are part of the TUI; here crew replies print as [crew] lines");
                 continue;
             }

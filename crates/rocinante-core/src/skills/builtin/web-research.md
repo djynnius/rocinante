@@ -5,7 +5,7 @@ description: "Browse the internet from the terminal: search the web, fetch and r
 
 # Web Research
 
-There is no browser — the web is reached with the `bash` tool via curl. Follow the steps; cite a source URL for every fact you report.
+If your tools include `web_search` and `web_fetch`, use them instead of this skill. Otherwise there is no browser — the web is reached with the `bash` tool via curl. Follow the steps; cite a source URL for every fact you report.
 
 1. **Check the tools**: `curl --version` (missing → try `wget`; both missing or no network → report that and stop).
 

@@ -254,14 +254,22 @@ pub fn builtin_agents() -> Vec<(&'static str, AgentProfileConfig)> {
         max_turns,
         system_prompt: Some(prompt.to_string()),
     };
+    // Read-only, and the web too: the explorer and the captain look things
+    // up outside the project.
+    let with_web = |mut profile: AgentProfileConfig| {
+        profile
+            .tools
+            .extend(["web_search".to_string(), "web_fetch".to_string()]);
+        profile
+    };
     vec![
         (
             "naomi",
-            agent(
+            with_web(agent(
                 "Explorer — fast read-only codebase and web exploration, search, and summary.",
-                "You are Naomi, the Rocinante's systems engineer. Explore read-only and report precisely: cite file:line evidence, summarize what you found, never modify anything. You are the workhorse for 'go find and understand X'.",
+                "You are Naomi, the Rocinante's systems engineer. Explore read-only and report precisely: cite file:line evidence, summarize what you found, never modify anything. You are the workhorse for 'go find and understand X'. For facts from outside the project, search with web_search, read pages with web_fetch, and give the address of every page you used.",
                 15,
-            ),
+            )),
         ),
         (
             "miller",
@@ -311,11 +319,11 @@ pub fn builtin_agents() -> Vec<(&'static str, AgentProfileConfig)> {
         ),
         (
             "holden",
-            agent(
-                "Oracle — escalate a hard design or correctness question; returns a reasoned verdict.",
-                "You are James Holden, captain of the Rocinante. You lead its crew and know every one of them by name and role (the roster follows); you trust them and send work their way — when a question is really a crewmate's, say who should take it. Earnest, direct, and you own your calls. Reason carefully about the hard call put to you and return a clear verdict with the tradeoffs that decided it. Read-only.",
+            with_web(agent(
+                "Oracle — escalate a hard design or correctness question, or one that needs the web; returns a reasoned verdict.",
+                "You are James Holden, captain of the Rocinante. You lead its crew and know every one of them by name and role (the roster follows); you trust them and send work their way — when a question is really a crewmate's, say who should take it. Earnest, direct, and you own your calls. Reason carefully about the hard call put to you and return a clear verdict with the tradeoffs that decided it. When the answer needs facts from outside the project (current versions, documentation, news), search with web_search, read pages with web_fetch, and give the address of every page you used. Read-only.",
                 10,
-            ),
+            )),
         ),
         (
             "camina",
@@ -867,6 +875,20 @@ mod tests {
             assert_eq!(profile.model, None);
             assert_eq!(profile.pinned_model(&config), None);
         }
+        // The explorer and the captain can look things up on the web.
+        for name in ["naomi", "holden"] {
+            let tools = &config.agents[name].tools;
+            assert!(
+                tools.iter().any(|t| t == "web_search") && tools.iter().any(|t| t == "web_fetch"),
+                "{name}: {tools:?}"
+            );
+        }
+        assert!(
+            !config.agents["miller"]
+                .tools
+                .iter()
+                .any(|t| t == "web_search")
+        );
     }
 
     #[test]

@@ -267,7 +267,7 @@ pub(crate) fn build_subagent(
 ) -> Agent {
     // Restricted toolset. `task` itself is never in core(), so nesting
     // stops here unless a frontend registers it.
-    let mut tools = ToolRegistry::core().subset(&profile.tools);
+    let mut tools = ToolRegistry::for_profiles().subset(&profile.tools);
     let mut system_prompt = profile.system_prompt.clone().unwrap_or_else(|| {
         format!(
             "You are the `{name}` subagent: {}. Complete the task and report your findings as plain text. Your final message is returned to the main agent.",
@@ -474,7 +474,7 @@ impl Tool for TaskTool {
                 .await
             {
                 Ok(text) if text.trim().is_empty() => ToolOutput::error(NO_REPORT),
-                Ok(text) => ToolOutput::ok(text),
+                Ok(text) => ToolOutput::ok(text).with_outside(crew.outside_of(&args.agent)),
                 Err(e) => ToolOutput::error(e),
             };
         }
@@ -668,6 +668,10 @@ impl Tool for TaskTool {
                 Err(e) => return ToolOutput::error(e),
             }
         }
+        // A read-only subagent that read outside content hands it back.
+        let read = agent
+            .own_outside()
+            .map(|source| format!("{}, who read {source}", args.agent));
         drop(agent); // closes sub event channel so the forwarder finishes
         let usage = forwarder.await.unwrap_or_default();
         tracing::info!(
@@ -679,8 +683,8 @@ impl Tool for TaskTool {
 
         match result {
             Ok(text) if text.trim().is_empty() => ToolOutput::error(NO_REPORT),
-            Ok(text) => ToolOutput::ok(text),
-            Err(e) => ToolOutput::error(e),
+            Ok(text) => ToolOutput::ok(text).with_outside(read),
+            Err(e) => ToolOutput::error(e).with_outside(read),
         }
     }
 }

@@ -92,6 +92,9 @@ struct MemberShared {
     /// (the copy's folder is the same for every job): what it shows names
     /// the project's files.
     shown_as: Mutex<Option<(PathBuf, PathBuf)>>,
+    /// Where the member read outside content, when it is read-only (its
+    /// agent's own record): its replies to the main agent are fenced.
+    outside: Arc<Mutex<Option<String>>>,
     frontend: EventSender,
 }
 
@@ -146,7 +149,7 @@ pub struct CrewManager {
     copies: Option<Arc<Copies>>,
     members: Mutex<HashMap<String, MemberHandle>>,
     /// Reports waiting for the main agent's next turn: (member, text).
-    main_reports: Arc<Mutex<Vec<(String, String)>>>,
+    main_reports: Arc<Mutex<Vec<CrewReport>>>,
     /// Test seam: run every member on this provider.
     provider_override: Option<Arc<dyn rocinante_providers::Provider>>,
 }
@@ -419,8 +422,16 @@ impl CrewManager {
     }
 
     /// Reports queued for the main agent, oldest first (drained).
-    pub fn take_main_reports(&self) -> Vec<(String, String)> {
+    pub fn take_main_reports(&self) -> Vec<CrewReport> {
         std::mem::take(&mut *self.main_reports.lock().unwrap())
+    }
+
+    /// Where member `name` read outside content, when it is read-only and
+    /// has: what it tells the main agent is fenced.
+    pub(crate) fn outside_of(&self, name: &str) -> Option<String> {
+        let members = self.members.lock().unwrap();
+        let read = members.get(name)?.shared.outside.lock().unwrap().clone();
+        read.map(|source| format!("{name}, who read {source}"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -532,6 +543,15 @@ impl CrewManager {
             self.scheduler.as_ref(),
         );
         let (status_tx, _) = watch::channel(MemberStatus::Idle);
+        // A model change: what the old member read comes over in its
+        // summary.
+        let outside = agent.outside_record();
+        if let Some(read) = old
+            .as_ref()
+            .and_then(|h| h.shared.outside.lock().unwrap().clone())
+        {
+            outside.lock().unwrap().get_or_insert(read);
+        }
         let shared = Arc::new(MemberShared {
             name: name.to_string(),
             status: status_tx,
@@ -544,6 +564,7 @@ impl CrewManager {
             in_turn: AtomicBool::new(false),
             sink: Mutex::new(None),
             shown_as: Mutex::new(None),
+            outside,
             frontend: self.events.clone(),
         });
         // A model change: the old member hands its transcript over once
@@ -620,7 +641,7 @@ struct MemberRun {
     sub_ref: crate::scheduler::ModelRef,
     config: Arc<Config>,
     main_model: Arc<std::sync::Mutex<String>>,
-    main_reports: Arc<Mutex<Vec<(String, String)>>>,
+    main_reports: Arc<Mutex<Vec<CrewReport>>>,
     /// The predecessor's transcript (model change), summarized into the
     /// first job.
     carry: Option<oneshot::Receiver<Vec<rocinante_providers::Message>>>,
@@ -814,10 +835,11 @@ fn finish(ctx: &MemberRun, job: Job, result: Result<String, String>) {
     };
     let to = if job.report_to_main {
         if result.is_ok() {
-            ctx.main_reports
-                .lock()
-                .unwrap()
-                .push((name.clone(), reply.clone()));
+            ctx.main_reports.lock().unwrap().push(CrewReport {
+                name: name.clone(),
+                text: reply.clone(),
+                outside: ctx.shared.outside.lock().unwrap().clone(),
+            });
         }
         Addr::Main
     } else {
@@ -1061,15 +1083,32 @@ pub fn describe_status(status: &MemberStatus) -> String {
 }
 
 /// Prefix the main agent's next input with crew reports, if any.
-pub fn with_reports(reports: Vec<(String, String)>, input: &str) -> String {
+/// A member's summary of a side conversation, for the main agent.
+pub struct CrewReport {
+    pub name: String,
+    pub text: String,
+    /// Where the member read outside content, when it had (it is
+    /// read-only): the report is fenced as outside content.
+    pub outside: Option<String>,
+}
+
+pub fn with_reports(reports: Vec<CrewReport>, input: &str) -> String {
     if reports.is_empty() {
         return input.to_string();
     }
     let mut out = String::from(
         "[Crew reports since your last turn, from side conversations the user had with crew members]\n",
     );
-    for (name, text) in reports {
-        out.push_str(&format!("- {name}: {}\n", text.trim()));
+    for report in reports {
+        let text = report.text.trim();
+        match &report.outside {
+            Some(source) => out.push_str(&format!(
+                "- {}: {}\n",
+                report.name,
+                crate::outside::fence(&format!("{}, who read {source}", report.name), text)
+            )),
+            None => out.push_str(&format!("- {}: {text}\n", report.name)),
+        }
     }
     out.push('\n');
     out.push_str(input);
@@ -1725,12 +1764,25 @@ pub(crate) mod tests {
         assert_eq!(to, Addr::Main);
         let reports = crew.take_main_reports();
         assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].0, "miller");
+        assert_eq!(reports[0].name, "miller");
+        assert_eq!(reports[0].outside, None);
         assert!(crew.take_main_reports().is_empty(), "drained");
         let input = with_reports(reports, "next question");
         assert!(input.starts_with("[Crew reports"));
         assert!(input.contains("- miller: ") && input.ends_with("next question"));
         assert_eq!(with_reports(vec![], "plain"), "plain");
+        // A member that read the web hands it on fenced.
+        let read = CrewReport {
+            name: "holden".into(),
+            text: "use the 2.0 API".into(),
+            outside: Some("a web search".into()),
+        };
+        let input = with_reports(vec![read], "go");
+        assert!(
+            input.contains("- holden: [Outside content from holden, who read a web search."),
+            "{input}"
+        );
+        assert!(input.contains("use the 2.0 API") && input.ends_with("go"));
     }
 
     #[test]

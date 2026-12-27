@@ -5,6 +5,8 @@
 //! - `Bash(git status)` — that exact command only.
 //! - `Read(./.env)` / `Read(**/*.pem)` — path glob for file tools.
 //! - `Edit` — every call to a tool, no matcher.
+//! - `web_fetch(domain:docs.rs)` — pages on docs.rs and its subdomains;
+//!   `web_fetch(https://docs.rs/*)` — addresses matching the glob.
 
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +58,10 @@ impl Rule {
                 let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                 command_matches(matcher, command)
             }
+            "web_fetch" => {
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                url_matches(matcher, url)
+            }
             // File tools: glob match on the path argument.
             _ => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -67,6 +73,24 @@ impl Rule {
             }
         }
     }
+}
+
+/// `domain:docs.rs` matches pages on docs.rs and its subdomains; anything
+/// else is a glob over the whole address.
+fn url_matches(matcher: &str, url: &str) -> bool {
+    if let Some(domain) = matcher.strip_prefix("domain:") {
+        let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let host = url::Url::parse(url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        return !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")));
+    }
+    globset::GlobBuilder::new(matcher)
+        .literal_separator(false)
+        .build()
+        .map(|g| g.compile_matcher().is_match(url.trim()))
+        .unwrap_or(false)
 }
 
 /// `cargo test:*` matches "cargo test" and "cargo test --all";
@@ -121,6 +145,21 @@ mod tests {
         let rule = Rule::parse("Bash(git status)").unwrap();
         assert!(rule.matches("bash", &json!({"command": "git status"})));
         assert!(!rule.matches("bash", &json!({"command": "git status --short"})));
+    }
+
+    #[test]
+    fn web_fetch_rules_match_a_site_or_a_glob() {
+        let site = Rule::parse("web_fetch(domain:docs.rs)").unwrap();
+        assert!(site.matches("web_fetch", &json!({"url": "https://docs.rs/tokio"})));
+        assert!(site.matches("web_fetch", &json!({"url": "https://api.docs.rs/x"})));
+        assert!(!site.matches("web_fetch", &json!({"url": "https://notdocs.rs/x"})));
+        assert!(!site.matches("web_fetch", &json!({"url": "https://evil.test/?docs.rs"})));
+        let glob = Rule::parse("web_fetch(https://doc.rust-lang.org/*)").unwrap();
+        assert!(glob.matches(
+            "web_fetch",
+            &json!({"url": "https://doc.rust-lang.org/std/"})
+        ));
+        assert!(!glob.matches("web_fetch", &json!({"url": "https://example.com/"})));
     }
 
     #[test]

@@ -6,6 +6,31 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `web_search` and `web_fetch`: read-only tools for searching the web
+  (DuckDuckGo, no key) and reading a page as plain text with its links.
+  `naomi` and `holden` have them, so you can ask holden a question that needs
+  the web in the crew pane (`@holden …`) while the main agent works. Any
+  profile can list them in its `tools`.
+- `/collaboration` opens the crew pane, like `/collaborate`.
+
+### Changed
+
+- A read-only agent that reads outside content now marks only itself, not
+  the whole session, so a web question to holden doesn't make the main
+  agent's auto mode start asking before commands. What it hands the main
+  agent (a `task` answer, an `@name report`) arrives fenced as outside
+  content and marks the session then.
+
+### Security
+
+- Once an agent has read outside content, a `web_fetch` of an address that
+  wasn't in your messages or listed by a page or search result asks first,
+  in every mode but turbo: an address the model makes up could carry data
+  out. `web_fetch(domain:…)` allow rules and an "always" answer allow a
+  site.
+
 ## [1.18.0] — 2026-12-25
 
 One-off subagents (`[crew] persistent = false`) that change files now work
