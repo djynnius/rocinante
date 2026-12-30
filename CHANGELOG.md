@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.20.0] — 2026-12-30
+
+Loops run in the background. Each `/loop` has an agent of its own, so it no
+longer gets in the way of your conversation; say what you want in your own
+words, listen for messages with `/loop listen`, and list or stop loops by
+number.
+
 ### Added
 
 - Loops run in the background. Each `/loop` gets a number and an agent of its
