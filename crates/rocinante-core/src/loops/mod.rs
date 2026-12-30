@@ -1018,6 +1018,9 @@ mod tests {
         let said = r.say("every 2 hours look for new tags");
         assert!(said.starts_with("Loop 2 started: every 2h"), "{said}");
         r.runs(2, 1).await;
+        // Only a loop that listens hears from outside.
+        assert_eq!(r.permissions.outside_source(), None);
+        assert_eq!(r.crew.read_by("ashford#1"), None);
 
         let list = r.say("list");
         assert!(list.starts_with("2 loops are active:"), "{list}");
