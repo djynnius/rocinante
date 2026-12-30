@@ -17,7 +17,7 @@ use rocinante_providers::GenParams;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::config::{AgentProfileConfig, Config};
+use crate::config::{ASHFORD, AgentProfileConfig, Config};
 use crate::crew::own_copy::{self, Copies, Once};
 use crate::permissions::PermissionEngine;
 use crate::provider_factory::{self, ResolvedModel};
@@ -60,6 +60,8 @@ pub struct TaskTool {
     write_gate: Arc<WriteGate>,
     /// Persistent members for the main agent's delegations.
     crew: Option<Arc<crate::crew::CrewManager>>,
+    /// Without a crew, ashford still persists: he keeps the user's loops.
+    keeper: Option<Arc<crate::crew::CrewManager>>,
     /// Where a one-off writer's own copy of the project goes (the crew's,
     /// when there is one); None takes turns in the project.
     copies: Option<Arc<Copies>>,
@@ -96,6 +98,7 @@ impl TaskTool {
             pinned_model,
             write_gate: WriteGate::new(),
             crew: None,
+            keeper: None,
             copies: None,
             provider_override: None,
             description,
@@ -137,6 +140,14 @@ impl TaskTool {
     /// The project's write gate, for the main agent to take as well.
     pub fn write_gate(&self) -> Arc<WriteGate> {
         Arc::clone(&self.write_gate)
+    }
+
+    /// Without a crew: send tasks for ashford to `keeper`, where he and the
+    /// loops live. Its write gate is everyone's.
+    pub fn with_keeper(mut self, keeper: Arc<crate::crew::CrewManager>) -> Self {
+        self.write_gate = keeper.write_gate();
+        self.keeper = Some(keeper);
+        self
     }
 
     /// Route the main agent's delegations to persistent crew members.
@@ -458,8 +469,9 @@ impl Tool for TaskTool {
         let tag = format!("task[{}]", args.agent);
 
         // The main agent's delegations go to persistent crew members.
+        let keeper = self.keeper.as_ref().filter(|_| args.agent == ASHFORD);
         if ctx.depth == 0
-            && let Some(crew) = &self.crew
+            && let Some(crew) = self.crew.as_ref().or(keeper)
         {
             return match crew
                 .ask_from_main(

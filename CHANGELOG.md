@@ -6,6 +6,41 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Loops run in the background. Each `/loop` gets a number and an agent of its
+  own (`ashford#1`, `ashford#2`), so it never takes a turn of the main
+  conversation, and up to 20 run side by side. `/loop` or `/loops` lists
+  them, `/loop stop 2` ends one, `/loop stop all` ends them all.
+- `ashford`, the crew's eleventh member, keeps the loops:
+  `@ashford show active loops`, `@ashford cancel loop 2`, or ask him for a
+  loop in your own words. `@ashford#2 …` talks to one loop, which remembers
+  it in later runs.
+- `/loop listen …` runs when something arrives instead of on a clock: on a
+  local port (web requests, lines, or bare connections), in a file, in what a
+  command prints, or as Signal messages through signal-cli.
+- `/loop` takes everyday words (`/loop i want you to check the website every
+  5 mins`). What Rocinante can't read itself goes to ashford, who sets the
+  loop up or asks what is missing.
+- A loop ends itself when you said when (`until the build passes`).
+
+### Changed
+
+- A loop's first run comes at once, not after the first interval. Each run
+  starts on an empty context with the last report beside it, and one that
+  finds nothing new says nothing.
+- In `--no-tui` mode, only `y`, `a`, `n` or Enter answers a permission
+  question. Anything else is kept as your next message instead of counting
+  as a no.
+
+### Fixed
+
+- In `--no-tui` mode, a permission question from the crew that came up while
+  the prompt was waiting couldn't be answered: the answer went to the main
+  agent as a message.
+- In `--no-tui` mode, a burst of output could end all printing for the rest
+  of the session.
+
 ## [1.19.0] — 2026-12-27
 
 holden and naomi can search the web and read pages, so you can ask holden a

@@ -7,7 +7,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 
 use rocinante_core::config::Mode;
-use rocinante_core::interval;
 
 use rocinante_core::agent::events::{Addr, MemberStatus};
 
@@ -33,7 +32,7 @@ const TIPS: [&str; 5] = [
     "run /init to teach rocinante this project",
     "BRAINBOX.md remembers — /quit saves your session memory",
     "delegate: define [agents.*] and the task tool appears",
-    "automate: /loop 5m <prompt> re-sends on an interval — /loop stop disarms",
+    "automate: /loop 5m <task> repeats it in the background — /loop lists, /loop stop 1 ends one",
     "/config <request> — the agent edits your config (model aliases, providers…)",
 ];
 
@@ -395,9 +394,10 @@ fn draw_status(app: &App, frame: &mut Frame, area: Rect, sidebar: bool) {
             fmt_tokens(app.prompt_tokens),
             fmt_tokens(app.completion_tokens)
         )));
-        if let Some(armed) = &app.loop_spec {
+        if !app.loops.is_empty() {
+            let s = if app.loops.len() == 1 { "" } else { "s" };
             spans.push(Span::styled(
-                format!("  ⟳ {}", interval::display(armed.every)),
+                format!("  ⟳ {} loop{s}", app.loops.len()),
                 Style::new().fg(Color::DarkGray),
             ));
         }
@@ -796,6 +796,7 @@ const BRAND_CYAN: Color = Color::Rgb(0x00, 0xB4, 0xD8);
 
 fn sidebar_lines(app: &App) -> Vec<Line<'static>> {
     const SKILL_CAP: usize = 8;
+    const LOOP_CAP: usize = 5;
     let dim = Style::new().fg(Color::DarkGray);
     let body_w = SIDEBAR_WIDTH as usize - 2; // left padding only, no border
     let mut out = Vec::new();
@@ -916,10 +917,24 @@ fn sidebar_lines(app: &App) -> Vec<Line<'static>> {
     }
 
     let mut session_rows: Vec<Line<'static>> = Vec::new();
-    if let Some(armed) = &app.loop_spec {
+    // Each loop by its number, as `/loop stop 2` wants it.
+    for l in app.loops.iter().take(LOOP_CAP) {
+        let glyph = if l.running {
+            SPINNER[app.spinner % SPINNER.len()]
+        } else {
+            "⟳"
+        };
+        let mut row = format!("{glyph} {} {} · {}", l.id, l.when, l.task);
+        let room = SIDEBAR_WIDTH as usize - 2;
+        if row.chars().count() > room {
+            row = row.chars().take(room - 1).collect::<String>() + "…";
+        }
+        session_rows.push(Line::styled(row, Style::new().fg(Color::Cyan)));
+    }
+    if app.loops.len() > LOOP_CAP {
         session_rows.push(Line::styled(
-            format!("⟳ loop {}", interval::display(armed.every)),
-            Style::new().fg(Color::Cyan),
+            format!("+{} more — /loop lists them", app.loops.len() - LOOP_CAP),
+            dim,
         ));
     }
     if let Some(pin) = &app.submodel {
@@ -1678,8 +1693,8 @@ fn fmt_tokens(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{ContextBreakdown, LoopSpec, SessionInfo};
-    use std::time::{Duration, Instant};
+    use crate::app::{ContextBreakdown, SessionInfo};
+    use rocinante_core::agent::events::LoopSummary;
 
     #[test]
     fn fmt_tokens_humanizes_large_counts() {
@@ -1917,11 +1932,12 @@ mod tests {
         a.completion_tokens = 678;
         a.last_prompt_tokens = 16_384;
         a.active_agents.insert("scout".into());
-        a.loop_spec = Some(LoopSpec {
-            prompt: "check ci".into(),
-            every: Duration::from_secs(300),
-            next_due: Instant::now(),
-        });
+        a.loops = vec![LoopSummary {
+            id: 1,
+            when: "every 5m".into(),
+            task: "check ci".into(),
+            running: false,
+        }];
         a
     }
 
@@ -1990,7 +2006,7 @@ mod tests {
             "+2 more",
             "",
             "SESSION",
-            "⟳ loop 5m",
+            "⟳ 1 every 5m · check ci",
             "mcp tools: 3",
             "lsp ready",
         ];
@@ -2033,7 +2049,7 @@ mod tests {
         a.session.skills.clear();
         a.session.mcp_tools = 0;
         a.session.lsp_available = false;
-        a.loop_spec = None;
+        a.loops.clear();
         a.active_agents.clear();
         let rows = flatten(&sidebar_lines(&a));
         // The idle built-in (naomi) alone must not resurrect the section.

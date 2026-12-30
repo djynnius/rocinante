@@ -2,28 +2,21 @@
 //! Drives the agent purely through the AgentEvent/FrontendReply channels —
 //! exactly the surface the TUI and a future server use.
 //!
-//! Stdin discipline: the main loop reads a line only between turns; while a
-//! turn runs, stdin is free, so the event task can read the answer to a
-//! permission prompt without contention.
+//! The keyboard belongs to [`Console`]: it gives each line to the prompt or
+//! to the permission question on screen.
 
 use std::io::Write as _;
 use std::sync::Arc;
 
 use rocinante_core::agent::events::{
-    Addr, AgentEvent, AskedQuestion, CrewEvent, FrontendReply, PermissionDecision, QuestionAnswer,
-    SLOT_WAIT_TAG, ScrutinyKind,
+    Addr, AgentEvent, AskedQuestion, CrewEvent, FrontendReply, QuestionAnswer, SLOT_WAIT_TAG,
+    ScrutinyKind,
 };
 use rocinante_core::config::{AnswerScrutiny, Config, Mode, ScrutinyShow};
-use rocinante_core::interval;
+use rocinante_core::loops::Answer;
 
+use crate::console::Console;
 use crate::setup::{self, SessionChoice};
-
-/// One recurring `/loop` prompt; at most one per session.
-struct LoopState {
-    prompt: String,
-    every: std::time::Duration,
-    next_due: tokio::time::Instant,
-}
 
 pub async fn run(
     config: &Config,
@@ -46,6 +39,7 @@ pub async fn run(
         trust_notice,
         notices,
         crew,
+        loops,
         ..
     } = setup::build(config, model, mode, session_choice).await?;
     // Mutable working copies so /model can hot-reload config + catalog:
@@ -86,7 +80,13 @@ pub async fn run(
     let show = Arc::new(std::sync::Mutex::new(
         agent.scrutiny().map_or(ScrutinyShow::Badge, |s| s.show),
     ));
-    spawn_event_printer(frontend.events, frontend.replies.clone(), Arc::clone(&show));
+    let console = Console::new(frontend.replies.clone());
+    spawn_event_printer(
+        frontend.events,
+        frontend.replies.clone(),
+        Arc::clone(&show),
+        console.clone(),
+    );
     // What the next `/thinking` turns on: what `/thinking off` switched off,
     // or at first the `[scrutiny]` levels.
     let mut thinking_restore: Option<(AnswerScrutiny, bool)> =
@@ -109,36 +109,15 @@ pub async fn run(
         println!("{}", turbo_warning());
     }
 
-    let mut loop_state: Option<LoopState> = None;
+    console.read_keyboard();
     loop {
-        // One blocking read per prompt display. When an armed loop fires we
-        // keep selecting on this same handle (polling a JoinHandle is
-        // cancel-safe), so a partially-typed line is never lost and the
-        // prompt is not re-printed.
-        let mut pending = spawn_read_line(if agent.mode() == Mode::Turbo {
-            TURBO_PROMPT
-        } else {
-            "\x1b[1m> \x1b[0m"
-        });
-        let line = loop {
-            let deadline = loop_state.as_ref().map(|l| l.next_due);
-            tokio::select! {
-                read = &mut pending => break read?,
-                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
-                    if deadline.is_some() =>
-                {
-                    let armed = loop_state.as_mut().expect("deadline implies armed loop");
-                    armed.next_due = tokio::time::Instant::now() + armed.every;
-                    let prompt = armed.prompt.clone();
-                    println!("\x1b[36m⟳ {prompt}\x1b[0m");
-                    // Submitting runs the whole turn, exactly like typed
-                    // input; stdin stays free for permission prompts.
-                    if let Err(e) = agent.submit(&prompt).await {
-                        eprintln!("\x1b[31merror: {e}\x1b[0m");
-                    }
-                }
-            }
-        };
+        let line = console
+            .line(if agent.mode() == Mode::Turbo {
+                TURBO_PROMPT
+            } else {
+                "\x1b[1m> \x1b[0m"
+            })
+            .await;
         let Some(line) = line else {
             break;
         };
@@ -155,6 +134,13 @@ pub async fn run(
                 Some((n, b)) => (n, b.trim()),
                 None => (rest, ""),
             };
+            // `@ashford`, `@ashford#2`: the loops.
+            if let Some(answer) = loops.ask(name, body) {
+                if let Answer::Here(said) = answer {
+                    println!("{}", sanitize_terminal(&said));
+                }
+                continue;
+            }
             if let Some(crew) = crew.as_ref().filter(|c| c.is_member(name)) {
                 match body {
                     "" | "status" | "?" => println!("\x1b[90m{}\x1b[0m", crew.status_line(name)),
@@ -250,59 +236,13 @@ pub async fn run(
                 if let Ok(fresh) = rocinante_core::config::load(&cwd) {
                     config = fresh;
                 }
-                localmodel_command(&mut agent, &mut config, &main_model, arg).await;
+                localmodel_command(&mut agent, &mut config, &main_model, arg, &console).await;
                 refresh_sub_model(&mut agent, &config, &main_model, &subagent_model);
                 continue;
             }
-            "/loop" => {
-                match arg {
-                    "" => match &loop_state {
-                        Some(l) => {
-                            let left = l
-                                .next_due
-                                .saturating_duration_since(tokio::time::Instant::now());
-                            println!(
-                                "loop: every {} — {} (next in {})",
-                                interval::display(l.every),
-                                l.prompt,
-                                interval::display(std::time::Duration::from_secs(
-                                    left.as_secs().max(1)
-                                ))
-                            );
-                        }
-                        None => println!("no loop armed"),
-                    },
-                    "stop" => {
-                        if loop_state.take().is_some() {
-                            println!("loop stopped");
-                        } else {
-                            println!("no loop armed");
-                        }
-                    }
-                    _ => {
-                        let (spec, prompt) = match arg.split_once(char::is_whitespace) {
-                            Some((s, p)) => (s, p.trim()),
-                            None => (arg, ""),
-                        };
-                        if prompt.is_empty() {
-                            eprintln!("usage: /loop <interval> <prompt> | /loop stop | /loop");
-                            continue;
-                        }
-                        match interval::parse(spec) {
-                            Ok(every) => {
-                                println!(
-                                    "loop armed: every {} — {prompt}",
-                                    interval::display(every)
-                                );
-                                loop_state = Some(LoopState {
-                                    prompt: prompt.to_string(),
-                                    every,
-                                    next_due: tokio::time::Instant::now() + every,
-                                });
-                            }
-                            Err(e) => eprintln!("\x1b[31m{e}\x1b[0m"),
-                        }
-                    }
+            "/loop" | "/loops" => {
+                if let Answer::Here(said) = loops.command(arg) {
+                    println!("{}", sanitize_terminal(&said));
                 }
                 continue;
             }
@@ -490,10 +430,11 @@ pub async fn run(
         }
         // Plan-mode exit flow: the plan is on screen — offer to run it.
         if agent.mode() == Mode::Plan {
-            let answer = spawn_read_line(
-                "\x1b[33mplan ready — [e]xecute (normal) · [a]uto · Enter to stay in plan: \x1b[0m",
-            )
-            .await?;
+            let answer = console
+                .line(
+                    "\x1b[33mplan ready — [e]xecute (normal) · [a]uto · Enter to stay in plan: \x1b[0m",
+                )
+                .await;
             let switched = match answer.as_deref().map(str::trim) {
                 Some("e") | Some("E") => {
                     agent.set_mode(Mode::Normal);
@@ -516,6 +457,7 @@ pub async fn run(
             }
         }
     }
+    loops.shutdown().await;
     lsp.shutdown().await;
     println!();
     Ok(())
@@ -735,13 +677,10 @@ fn sanitize_terminal(s: &str) -> String {
         .collect()
 }
 
-/// Blocking line read off the runtime. Resolves to None on EOF. Returns the
-/// JoinHandle so the caller can select against it repeatedly without losing
-/// a partially-typed line.
 /// Ask `ask_user`'s questions one by one at the prompt: a number picks an
 /// option, Enter alone the recommended one, `-` skips, anything else is the
 /// user's own answer. End of input skips the rest.
-fn ask_in_line_mode(questions: &[AskedQuestion]) -> Vec<QuestionAnswer> {
+async fn ask_in_line_mode(questions: &[AskedQuestion], console: &Console) -> Vec<QuestionAnswer> {
     let mut answers = Vec::new();
     let total = questions.len();
     for (n, q) in questions.iter().enumerate() {
@@ -769,14 +708,12 @@ fn ask_in_line_mode(questions: &[AskedQuestion]) -> Vec<QuestionAnswer> {
             (n, true) => format!("1–{n}, or write your own (Enter = 1, '-' skips): "),
             (n, false) => format!("1–{n}, or write your own ('-' skips): "),
         };
-        print!("\x1b[90m{how}\x1b[0m");
-        std::io::stdout().flush().ok();
-        let mut buf = String::new();
-        if std::io::stdin().read_line(&mut buf).unwrap_or(0) == 0 {
+        println!("\x1b[90m{how}\x1b[0m");
+        let Some(buf) = console.line("\x1b[1m? \x1b[0m").await else {
             println!();
             answers.resize(total, QuestionAnswer::Skipped);
             return answers;
-        }
+        };
         answers.push(line_answer(buf.trim(), q));
     }
     answers
@@ -805,19 +742,6 @@ fn turbo_warning() -> String {
     )
 }
 
-fn spawn_read_line(prompt_text: &'static str) -> tokio::task::JoinHandle<Option<String>> {
-    tokio::task::spawn_blocking(move || {
-        print!("{prompt_text}");
-        std::io::stdout().flush().ok();
-        let mut buf = String::new();
-        match std::io::stdin().read_line(&mut buf) {
-            Ok(0) => None,
-            Ok(_) => Some(buf),
-            Err(_) => None,
-        }
-    })
-}
-
 /// Tell the agent which model its subagents run on by default: the
 /// `/submodel` pin, else what the profiles say — the main model for every
 /// profile that pins none, so this follows `/model`.
@@ -843,6 +767,7 @@ async fn localmodel_command(
     config: &mut Config,
     main_model: &Arc<std::sync::Mutex<String>>,
     arg: &str,
+    console: &Console,
 ) {
     use rocinante_core::local_models as lm;
     let absolute = |raw: &str| {
@@ -861,10 +786,9 @@ async fn localmodel_command(
         matches!(first, "dir" | "folder") || (arg.is_empty() && lm::model_dir(config).is_none());
     if ask_dir {
         let raw = if rest.is_empty() {
-            let Ok(Some(answer)) = spawn_read_line(
-                "\x1b[33mWhere are your GGUF models? Folder (Enter cancels): \x1b[0m",
-            )
-            .await
+            let Some(answer) = console
+                .line("\x1b[33mWhere are your GGUF models? Folder (Enter cancels): \x1b[0m")
+                .await
             else {
                 return;
             };
@@ -1114,6 +1038,7 @@ fn spawn_event_printer(
     mut events: tokio::sync::broadcast::Receiver<AgentEvent>,
     replies: tokio::sync::mpsc::Sender<FrontendReply>,
     show: Arc<std::sync::Mutex<ScrutinyShow>>,
+    console: Console,
 ) {
     tokio::spawn(async move {
         let mut mid_text = false;
@@ -1123,7 +1048,13 @@ fn spawn_event_printer(
                 *mid = false;
             }
         };
-        while let Ok(event) = events.recv().await {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                // Some output is lost, not the rest of the session's.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             match event {
                 AgentEvent::AssistantText { delta } => {
                     mid_text = true;
@@ -1194,46 +1125,28 @@ fn spawn_event_printer(
                     ..
                 } => {
                     end_text(&mut mid_text);
-                    if let Some(detail) = detail {
-                        for line in detail.lines() {
-                            let color = match line.as_bytes().first() {
-                                Some(b'+') => "\x1b[32m",
-                                Some(b'-') => "\x1b[31m",
-                                Some(b'@') => "\x1b[36m",
-                                _ => "\x1b[90m",
-                            };
-                            println!("{color}{}\x1b[0m", sanitize_terminal(line));
-                        }
+                    let mut text = String::new();
+                    for line in detail.iter().flat_map(|d| d.lines()) {
+                        let color = match line.as_bytes().first() {
+                            Some(b'+') => "\x1b[32m",
+                            Some(b'-') => "\x1b[31m",
+                            Some(b'@') => "\x1b[36m",
+                            _ => "\x1b[90m",
+                        };
+                        text.push_str(&format!("{color}{}\x1b[0m\n", sanitize_terminal(line)));
                     }
-                    let summary = sanitize_terminal(&summary);
-                    let decision = tokio::task::spawn_blocking(move || {
-                        print!("\x1b[33m? {summary}\x1b[0m — allow? [y]es / [a]lways / [n]o: ");
-                        std::io::stdout().flush().ok();
-                        let mut buf = String::new();
-                        std::io::stdin().read_line(&mut buf).ok();
-                        match buf.trim().to_ascii_lowercase().as_str() {
-                            "y" | "yes" => PermissionDecision::Allow,
-                            "a" | "always" => PermissionDecision::AlwaysAllow,
-                            _ => PermissionDecision::Deny,
-                        }
-                    })
-                    .await
-                    .unwrap_or(PermissionDecision::Deny);
-                    let _ = replies
-                        .send(FrontendReply::Permission {
-                            request_id,
-                            decision,
-                        })
-                        .await;
+                    text.push_str(&format!(
+                        "\x1b[33m? {}\x1b[0m — allow? [y]es / [a]lways / [n]o: ",
+                        sanitize_terminal(&summary)
+                    ));
+                    console.ask(request_id, text);
                 }
                 AgentEvent::QuestionsAsked {
                     request_id,
                     questions,
                 } => {
                     end_text(&mut mid_text);
-                    let answers = tokio::task::spawn_blocking(move || ask_in_line_mode(&questions))
-                        .await
-                        .unwrap_or_default();
+                    let answers = ask_in_line_mode(&questions, &console).await;
                     let _ = replies
                         .send(FrontendReply::Answers {
                             request_id,
@@ -1291,7 +1204,9 @@ fn spawn_event_printer(
                 }
                 AgentEvent::Notice { message } => {
                     end_text(&mut mid_text);
-                    println!("\x1b[90m{}\x1b[0m", sanitize_terminal(&message));
+                    console.aside(|| {
+                        println!("\x1b[90m{}\x1b[0m", sanitize_terminal(&message));
+                    });
                 }
                 // The embedded llama.cpp loading or reading a long prompt:
                 // one dim line, rewritten in place, cleared when it is done.
@@ -1309,15 +1224,17 @@ fn spawn_event_printer(
                     // already show under their task call.
                     if matches!(to, Addr::User) || matches!(from, Addr::User) {
                         end_text(&mut mid_text);
-                        println!(
-                            "\x1b[36m[crew] {from} → {to}:\x1b[0m {}",
-                            sanitize_terminal(text.trim())
-                        );
+                        console.aside(|| {
+                            println!(
+                                "\x1b[36m[crew] {from} → {to}:\x1b[0m {}",
+                                sanitize_terminal(text.trim())
+                            );
+                        });
                     }
                 }
                 AgentEvent::Crew(CrewEvent::MemberDropped { name, reason }) => {
                     end_text(&mut mid_text);
-                    println!("\x1b[90m[crew] {name}: {reason}\x1b[0m");
+                    console.aside(|| println!("\x1b[90m[crew] {name}: {reason}\x1b[0m"));
                 }
                 AgentEvent::Error { message, .. } => {
                     end_text(&mut mid_text);

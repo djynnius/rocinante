@@ -294,13 +294,23 @@ in its backend's lane (`cloud_concurrency = 3` for Ollama Cloud by default;
 set 10 on Max/Team plans), so a fan-out larger than the backend serves waits
 its turn — `⏳ waiting for a model slot` — instead of being rejected.
 
-## Recurring prompts: /loop
+## Loops: /loop and @ashford
 
-`/loop 5m check git status and summarize new changes` re-submits that prompt
-every 5 minutes while the session is open (never mid-turn; fires after the
-current turn finishes if due). `/loop` shows status, `/loop stop` disarms.
-One loop at a time. For unattended loops, pair with `--mode auto` plus
-permission allow-rules so it doesn't sit waiting on an ask.
+A loop does something again and again, or whenever something arrives, in the
+background: each one is run by an agent of its own (`ashford#1`, `ashford#2`),
+so it never gets in the way of your conversation. Say it in your own words:
+
+```
+/loop 5m check git status and summarize new changes
+/loop i want you to check https://example.com every 5 mins
+/loop listen on localhost port 8082 for any new message
+/loop listen to signal cli for new messages
+```
+
+`/loop` (or `@ashford show active loops`) lists them by number, and
+`/loop stop 2` (or `@ashford cancel loop 2`) ends one. For loops you leave
+alone, pair with `--mode auto` or allow rules so they don't sit waiting for a
+permission. See [Loops](docs/GUIDE.md#loops) in the guide.
 
 ## Project memory: PILOT.md and BRAINBOX.md
 

@@ -1,3 +1,4 @@
+mod console;
 mod repl;
 mod setup;
 
@@ -275,6 +276,7 @@ async fn run_tui(
         main_model: s.main_model,
         subagent_model: s.subagent_model,
         crew: s.crew.clone(),
+        loops: std::sync::Arc::clone(&s.loops),
     };
     // MCP server connections must outlive the TUI (drop kills the servers).
     let _mcp_keepalive = s.mcp;
@@ -292,6 +294,7 @@ async fn run_tui(
         s.project_files,
     )
     .await;
+    s.loops.shutdown().await;
     s.lsp.shutdown().await;
     result
 }

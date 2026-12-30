@@ -129,6 +129,8 @@ pub enum AgentEvent {
     },
     /// Crew (persistent subagents) activity for the collaborate pane.
     Crew(CrewEvent),
+    /// The active loops, each time one starts, ends, or goes to work.
+    Loops(Vec<LoopSummary>),
     /// Informational line for the transcript (not an error).
     Notice {
         message: String,
@@ -217,10 +219,23 @@ pub enum CrewEvent {
         name: String,
         total: u64,
     },
+    /// It is gone for good (a loop's keeper): nothing to show any more.
+    MemberRemoved(String),
     MemberDropped {
         name: String,
         reason: String,
     },
+}
+
+/// An active `/loop`, for a status display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopSummary {
+    pub id: u32,
+    /// "every 5m", "port 8082", "`tail -F app.log`".
+    pub when: String,
+    pub task: String,
+    /// Doing its task right now.
+    pub running: bool,
 }
 
 /// One clarifying question and the options to pick from. The user may

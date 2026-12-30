@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use rocinante_core::agent::Agent;
 use rocinante_core::agent::events::{AgentEvent, FrontendHandle, FrontendReply};
 use rocinante_core::config::Config;
+use rocinante_core::loops::Answer;
 use rocinante_core::provider_factory::{self, ModelCatalog};
 
 use app::{App, Effect, Msg, TalkCmd, VoiceMsg};
@@ -176,6 +177,8 @@ pub struct ModelSwitcher {
     pub subagent_model: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Persistent subagents for `@name` messages; None when the crew is off.
     pub crew: Option<std::sync::Arc<rocinante_core::crew::CrewManager>>,
+    /// The user's background loops: `/loop` and `@ashford`.
+    pub loops: std::sync::Arc<rocinante_core::loops::LoopManager>,
 }
 
 /// Reload the layered config and re-discover the model catalog so aliases
@@ -495,6 +498,18 @@ async fn event_loop(
                         }
                     });
                 }
+                Effect::Loop(arg) => {
+                    if let Answer::Here(said) = switcher.loops.command(&arg) {
+                        app.push_notice(said);
+                    }
+                }
+                Effect::LoopAsk { name, text } => {
+                    if let Some(Answer::Here(said)) = switcher.loops.ask(&name, &text) {
+                        // What was sent on shows as a crew message.
+                        app.echo_user(format!("@{name} {text}").trim_end());
+                        app.push_notice(said);
+                    }
+                }
                 Effect::CrewSend { to, text } => match &switcher.crew {
                     Some(crew) => {
                         if let Err(e) = crew.send_from_user(&to, &text) {
@@ -545,6 +560,7 @@ async fn event_loop(
                             app.push_notice(line);
                         }
                     } else {
+                        switcher.loops.shutdown().await;
                         match rocinante_core::selfupdate::uninstall_apply(purge) {
                             Ok(outcome) => {
                                 for line in outcome.lines {

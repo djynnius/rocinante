@@ -14,6 +14,7 @@ pub mod first_run;
 pub mod interval;
 pub mod lessons;
 pub mod local_models;
+pub mod loops;
 pub mod lsp;
 pub mod mcp;
 pub mod outside;

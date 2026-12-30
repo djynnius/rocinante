@@ -428,6 +428,7 @@ pub fn builtin_agents() -> Vec<(&'static str, AgentProfileConfig)> {
                 ),
             },
         ),
+        (ASHFORD, ashford()),
         (
             FRED,
             AgentProfileConfig {
@@ -456,6 +457,40 @@ pub fn builtin_agents() -> Vec<(&'static str, AgentProfileConfig)> {
             },
         ),
     ]
+}
+
+/// The crew member who keeps the user's loops: `/loop` and `@ashford`.
+pub const ASHFORD: &str = "ashford";
+
+/// The built-in ashford. What he does comes from [`crate::loops`]: he sets
+/// loops up, and each loop is kept by a copy of him.
+pub fn ashford() -> AgentProfileConfig {
+    AgentProfileConfig {
+        description: "Watchman — keeps loops in the background: work repeated every so often, \
+                      or done whenever something arrives (a port, a log, messages); starts, \
+                      lists and stops them."
+            .to_string(),
+        model: None,
+        tools: [
+            "read",
+            "grep",
+            "glob",
+            "bash",
+            "edit",
+            "write",
+            "skill",
+            "web_search",
+            "web_fetch",
+        ]
+        .map(String::from)
+        .to_vec(),
+        max_turns: 20,
+        system_prompt: Some(
+            "You are Klaes Ashford, the old captain who keeps the watch while the others work: \
+             patient, plain-spoken, and awake when it matters."
+                .to_string(),
+        ),
+    }
 }
 
 /// The crew member who makes decisions: the `decisions` skill and the
@@ -864,6 +899,7 @@ mod tests {
             "avasarala",
             "camina",
             "monica",
+            "ashford",
             "fred",
         ] {
             assert!(

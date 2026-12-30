@@ -15,11 +15,10 @@ use unicode_width::UnicodeWidthChar;
 use uuid::Uuid;
 
 use rocinante_core::agent::events::{
-    Addr, AgentEvent, AskedQuestion, CrewEvent, MemberStatus, PermissionDecision, QuestionAnswer,
-    SLOT_WAIT_TAG, ScrutinyKind,
+    Addr, AgentEvent, AskedQuestion, CrewEvent, LoopSummary, MemberStatus, PermissionDecision,
+    QuestionAnswer, SLOT_WAIT_TAG, ScrutinyKind,
 };
-use rocinante_core::config::{AnswerScrutiny, Mode, ScrutinyShow};
-use rocinante_core::interval;
+use rocinante_core::config::{ASHFORD, AnswerScrutiny, Mode, ScrutinyShow};
 use rocinante_core::wake::{self, WakeWord};
 use rocinante_providers::Effort;
 
@@ -76,8 +75,10 @@ pub enum Cell {
 pub struct CrewLine {
     pub from: Addr,
     pub to: Addr,
-    /// First line of the message, capped.
+    /// First line of the message, capped; a loop's report whole.
     pub text: String,
+    /// From a loop: what it says is for reading, not for the record.
+    pub report: bool,
     /// Colours of `from` / `to` when they are members.
     pub from_color: Option<Color>,
     pub to_color: Option<Color>,
@@ -551,14 +552,6 @@ pub struct ContextBreakdown {
     pub lessons_preview: Option<String>,
 }
 
-/// One recurring `/loop` prompt; at most one per session.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LoopSpec {
-    pub prompt: String,
-    pub every: Duration,
-    pub next_due: Instant,
-}
-
 /// In-session `/model` picker overlay state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelPicker {
@@ -767,6 +760,13 @@ pub enum Effect {
     Scrutiny(ScrutinyCmd),
     /// `/toolbox …`: status/install/update/remove external CLIs.
     Toolbox(String),
+    /// `/loop …`: start, list or stop loops, in the user's words.
+    Loop(String),
+    /// `@ashford text`, or `@ashford#2 text` for one loop.
+    LoopAsk {
+        name: String,
+        text: String,
+    },
     /// `@name text`: message a crew member.
     CrewSend {
         to: String,
@@ -961,8 +961,8 @@ pub struct App {
     history_pos: Option<usize>,
     /// Draft stashed when Up first enters history browsing.
     history_draft: String,
-    /// Armed `/loop` recurring prompt, if any.
-    pub loop_spec: Option<LoopSpec>,
+    /// The active `/loop`s, by number.
+    pub loops: Vec<LoopSummary>,
     /// Extended thinking on (status-line indicator).
     pub think: bool,
     /// Reasoning-effort tier (status/sidebar indicator).
@@ -1066,7 +1066,7 @@ impl App {
             history: Vec::new(),
             history_pos: None,
             history_draft: String::new(),
-            loop_spec: None,
+            loops: Vec::new(),
             think: false,
             effort: Effort::default(),
             submodel: None,
@@ -1350,6 +1350,14 @@ impl App {
     }
 
     /// Frontend-local notice (e.g. the /model catalog); not agent-sourced.
+    /// The user's own words, for commands that answer in the transcript.
+    pub fn echo_user(&mut self, text: &str) {
+        self.live_text = false;
+        self.scroll = 0;
+        self.cells.push(Cell::User(text.to_string()));
+        self.dirty = true;
+    }
+
     pub fn push_notice(&mut self, text: impl Into<String>) {
         self.live_text = false;
         self.cells.push(Cell::Notice(text.into()));
@@ -1405,6 +1413,11 @@ impl App {
             Some((n, b)) => (n, b.trim()),
             None => (rest, ""),
         };
+        // The loops answer for ashford, who is there without a crew too.
+        if name == ASHFORD || name.starts_with("ashford#") {
+            let (name, body) = (name.to_string(), body.to_string());
+            return Some(vec![Effect::LoopAsk { name, text: body }]);
+        }
         if !self.session.crew.iter().any(|m| m == name) {
             // `@README.md explain` is a file reference, not a member.
             let looks_like_name = !name.is_empty()
@@ -1511,20 +1524,6 @@ impl App {
                 if !self.running && self.permissions.is_empty() && !self.voice_queue.is_empty() {
                     let text = std::mem::take(&mut self.voice_queue).join(" ");
                     return self.send_spoken(text);
-                }
-                // A due loop waits for the running turn to finish, then
-                // fires on the next tick.
-                if !self.running
-                    && let Some(armed) = &mut self.loop_spec
-                    && Instant::now() >= armed.next_due
-                {
-                    armed.next_due = Instant::now() + armed.every;
-                    let prompt = armed.prompt.clone();
-                    self.live_text = false;
-                    self.scroll = 0;
-                    self.cells.push(Cell::User(prompt.clone()));
-                    self.dirty = true;
-                    return vec![Effect::Submit(prompt)];
                 }
                 vec![]
             }
@@ -2124,6 +2123,7 @@ impl App {
                 self.cells.push(Cell::Notice(message));
             }
             AgentEvent::Crew(event) => self.on_crew(event),
+            AgentEvent::Loops(loops) => self.loops = loops,
             AgentEvent::ToolCallStarted {
                 call_id,
                 name,
@@ -2312,6 +2312,12 @@ impl App {
         if let Some(c) = self.crew_colors.get(name) {
             return *c;
         }
+        // A loop's keeper is an ashford: `ashford#2` wears his colour.
+        if let Some((base, _)) = name.split_once('#') {
+            let c = self.member_color(base);
+            self.crew_colors.insert(name.to_string(), c);
+            return c;
+        }
         let c = CREW_PALETTE[self.crew_colors.len() % CREW_PALETTE.len()];
         self.crew_colors.insert(name.to_string(), c);
         c
@@ -2361,20 +2367,23 @@ impl App {
                     entry.dropped = Some(reason);
                 }
             }
+            CrewEvent::MemberRemoved(name) => {
+                self.roster.remove(&name);
+            }
             CrewEvent::Message { from, to, text, .. } => {
                 // The user's side of crew conversations leaves one dim line
                 // each way in the transcript, so scrollback stays complete.
                 let user_side = matches!(to, Addr::User) || matches!(from, Addr::User);
                 if user_side {
-                    let first: String = text
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(100)
-                        .collect();
-                    let more = text.lines().count() > 1 || text.chars().count() > 100;
+                    // What a loop found out is what the user waits for: all
+                    // of it, within reason.
+                    let report = matches!(&from, Addr::Member(n) if n.starts_with(ASHFORD));
+                    let (lines, chars) = if report { (12, 900) } else { (1, 100) };
+                    let shown = text.lines().take(lines).collect::<Vec<_>>().join("\n");
+                    let first: String = shown.chars().take(chars).collect();
+                    let more = text.lines().count() > lines || shown.chars().count() > chars;
                     let note = (matches!(to, Addr::User)
+                        && (more || !report)
                         && self.right_pane != RightPane::Collaborate)
                         .then(|| format!("{from} replied in the crew pane — /collaborate"));
                     let line = CrewLine {
@@ -2383,10 +2392,13 @@ impl App {
                         from: from.clone(),
                         to: to.clone(),
                         text: format!("{first}{}", if more { "…" } else { "" }),
+                        report,
                         note,
                     };
-                    self.live_text = false;
-                    self.cells.push(Cell::Crew(line));
+                    // Above an answer that is still coming in, which goes on
+                    // in one piece.
+                    let at = self.cells.len() - usize::from(self.live_text);
+                    self.cells.insert(at, Cell::Crew(line));
                 } else {
                     // Delegations still claim their colour, so the roster
                     // and feed stay consistent.
@@ -2781,10 +2793,12 @@ impl App {
                 {
                     return self.on_talk_command(rest.trim());
                 }
-                if let Some(rest) = text.strip_prefix("/loop")
+                if let Some(rest) = text
+                    .strip_prefix("/loops")
+                    .or_else(|| text.strip_prefix("/loop"))
                     && (rest.is_empty() || rest.starts_with(char::is_whitespace))
                 {
-                    return self.on_loop_command(rest.trim());
+                    return vec![Effect::Loop(rest.trim().to_string())];
                 }
                 if let Some(rest) = text.strip_prefix("/thinking")
                     && (rest.is_empty() || rest.starts_with(char::is_whitespace))
@@ -3283,60 +3297,6 @@ impl App {
         self.input.chars.drain(start..cursor);
         self.input.cursor = start;
         self.input.insert_str(&format!("@{path} "));
-    }
-
-    /// `/loop` — bare shows status, `stop` disarms, `<interval> <prompt>` arms.
-    fn on_loop_command(&mut self, arg: &str) -> Vec<Effect> {
-        match arg {
-            "" => match &self.loop_spec {
-                Some(armed) => {
-                    let left = armed.next_due.saturating_duration_since(Instant::now());
-                    self.push_notice(format!(
-                        "loop: every {} — {} (next in {})",
-                        interval::display(armed.every),
-                        armed.prompt,
-                        interval::display(Duration::from_secs(left.as_secs().max(1)))
-                    ));
-                }
-                None => self.push_notice("no loop armed"),
-            },
-            "stop" => {
-                if self.loop_spec.take().is_some() {
-                    self.push_notice("loop stopped");
-                } else {
-                    self.push_notice("no loop armed");
-                }
-            }
-            _ => {
-                let (spec, prompt) = match arg.split_once(char::is_whitespace) {
-                    Some((s, p)) => (s, p.trim()),
-                    None => (arg, ""),
-                };
-                if prompt.is_empty() {
-                    self.push_notice("usage: /loop <interval> <prompt> | /loop stop | /loop");
-                    return vec![];
-                }
-                match interval::parse(spec) {
-                    Ok(every) => {
-                        self.loop_spec = Some(LoopSpec {
-                            prompt: prompt.to_string(),
-                            every,
-                            next_due: Instant::now() + every,
-                        });
-                        self.push_notice(format!(
-                            "loop armed: every {} — {prompt}",
-                            interval::display(every)
-                        ));
-                    }
-                    Err(e) => {
-                        self.live_text = false;
-                        self.cells.push(Cell::Error(e));
-                        self.dirty = true;
-                    }
-                }
-            }
-        }
-        vec![]
     }
 
     fn on_ctrl_c(&mut self) -> Vec<Effect> {
@@ -4035,7 +3995,8 @@ fn crew_line(c: &CrewLine, width: usize) -> Vec<Line<'static>> {
         } else {
             spans.push(Span::raw(" ".repeat(head_width)));
         }
-        spans.push(Span::styled(line, dim));
+        let style = if c.report { Style::new() } else { dim };
+        spans.push(Span::styled(line, style));
         out.push(Line::from(spans));
     }
     out
@@ -5176,17 +5137,6 @@ mod tests {
         assert_eq!(a.scroll, max - 3);
     }
 
-    /// A LoopSpec that is already due; tests can't sleep, and backdating
-    /// Instant::now() can panic on some platforms, so the fire condition's
-    /// `>=` lets `next_due = now` count as due.
-    fn due_loop(prompt: &str, every_secs: u64) -> LoopSpec {
-        LoopSpec {
-            prompt: prompt.into(),
-            every: Duration::from_secs(every_secs),
-            next_due: Instant::now(),
-        }
-    }
-
     #[test]
     fn slash_update_emits_update_effect() {
         let mut a = app();
@@ -5332,69 +5282,39 @@ mod tests {
         assert!(prompt.contains("Do not edit"));
     }
 
-    #[test]
-    fn loop_command_arms_and_notices() {
-        let mut a = app();
-        type_str(&mut a, "/loop 5m check git status");
-        let effects = a.update(key(KeyCode::Enter));
-        assert!(effects.is_empty(), "arming submits nothing");
-        let armed = a.loop_spec.as_ref().expect("loop armed");
-        assert_eq!(armed.prompt, "check git status");
-        assert_eq!(armed.every, Duration::from_secs(300));
-        assert!(armed.next_due > Instant::now() + Duration::from_secs(290));
-        assert!(
-            matches!(a.cells.last(), Some(Cell::Notice(n)) if n == "loop armed: every 5m — check git status")
-        );
+    fn active(id: u32, when: &str, task: &str) -> LoopSummary {
+        LoopSummary {
+            id,
+            when: when.into(),
+            task: task.into(),
+            running: false,
+        }
     }
 
     #[test]
-    fn loop_bare_shows_status_or_none() {
-        let mut a = app();
-        type_str(&mut a, "/loop");
-        a.update(key(KeyCode::Enter));
-        assert!(matches!(a.cells.last(), Some(Cell::Notice(n)) if n == "no loop armed"));
-        type_str(&mut a, "/loop 1h poll ci");
-        a.update(key(KeyCode::Enter));
-        type_str(&mut a, "/loop");
-        a.update(key(KeyCode::Enter));
-        assert!(
-            matches!(a.cells.last(), Some(Cell::Notice(n)) if n.contains("every 1h — poll ci") && n.contains("next in"))
-        );
-    }
-
-    #[test]
-    fn loop_stop_disarms() {
-        let mut a = app();
-        type_str(&mut a, "/loop 30s ping");
-        a.update(key(KeyCode::Enter));
-        assert!(a.loop_spec.is_some());
-        type_str(&mut a, "/loop stop");
-        let effects = a.update(key(KeyCode::Enter));
-        assert!(effects.is_empty());
-        assert!(a.loop_spec.is_none());
-        assert!(matches!(a.cells.last(), Some(Cell::Notice(n)) if n == "loop stopped"));
-        type_str(&mut a, "/loop stop");
-        a.update(key(KeyCode::Enter));
-        assert!(matches!(a.cells.last(), Some(Cell::Notice(n)) if n == "no loop armed"));
-    }
-
-    #[test]
-    fn loop_bad_interval_shows_error() {
-        let mut a = app();
-        type_str(&mut a, "/loop 5x do things");
-        let effects = a.update(key(KeyCode::Enter));
-        assert!(effects.is_empty());
-        assert!(a.loop_spec.is_none());
-        assert!(matches!(a.cells.last(), Some(Cell::Error(_))));
-    }
-
-    #[test]
-    fn loop_missing_prompt_shows_usage() {
-        let mut a = app();
-        type_str(&mut a, "/loop 5m");
-        assert!(a.update(key(KeyCode::Enter)).is_empty());
-        assert!(a.loop_spec.is_none());
-        assert!(matches!(a.cells.last(), Some(Cell::Notice(n)) if n.starts_with("usage:")));
+    fn loop_words_go_to_the_loops_as_typed() {
+        for (typed, arg) in [
+            ("/loop 5m check git status", "5m check git status"),
+            ("/loop", ""),
+            (
+                "/loop i want you to check the website every 5mins",
+                "i want you to check the website every 5mins",
+            ),
+            ("/loop stop 2", "stop 2"),
+            ("/loops", ""),
+        ] {
+            let mut a = app();
+            started(&mut a);
+            type_str(&mut a, typed);
+            // At once, a running turn or not.
+            assert_eq!(
+                a.update(key(KeyCode::Enter)),
+                vec![Effect::Loop(arg.into())],
+                "{typed}"
+            );
+            let shown = a.cells.iter().filter(|c| matches!(c, Cell::User(_)));
+            assert_eq!(shown.count(), 1, "the words show once");
+        }
     }
 
     #[test]
@@ -5403,54 +5323,73 @@ mod tests {
         type_str(&mut a, "/loopy stuff");
         let effects = a.update(key(KeyCode::Enter));
         assert_eq!(effects, vec![Effect::Submit("/loopy stuff".into())]);
-        assert!(a.loop_spec.is_none());
     }
 
     #[test]
-    fn tick_fires_due_loop_when_idle() {
+    fn ashford_and_his_loops_are_asked_even_without_a_crew() {
         let mut a = app();
-        a.loop_spec = Some(due_loop("check things", 300));
-        let effects = a.update(Msg::Tick);
-        assert_eq!(effects, vec![Effect::Submit("check things".into())]);
-        assert!(matches!(a.cells.last(), Some(Cell::User(t)) if t == "check things"));
+        for (typed, name, text) in [
+            ("@ashford show active loops", "ashford", "show active loops"),
+            ("@ashford#2 cancel", "ashford#2", "cancel"),
+            ("@ashford", "ashford", ""),
+        ] {
+            type_str(&mut a, typed);
+            assert_eq!(
+                a.update(key(KeyCode::Enter)),
+                vec![Effect::LoopAsk {
+                    name: name.into(),
+                    text: text.into()
+                }]
+            );
+        }
     }
 
     #[test]
-    fn tick_advances_next_due_after_fire() {
-        let mut a = app();
-        a.loop_spec = Some(due_loop("p", 300));
-        a.update(Msg::Tick);
-        let next = a.loop_spec.as_ref().unwrap().next_due;
-        assert!(next > Instant::now() + Duration::from_secs(290));
-        // No longer due: the next tick must not fire again.
-        assert!(a.update(Msg::Tick).is_empty());
-    }
-
-    #[test]
-    fn tick_does_not_fire_while_running() {
+    fn a_loop_reports_in_full_without_splitting_the_answer() {
         let mut a = app();
         started(&mut a);
-        a.loop_spec = Some(due_loop("p", 300));
-        let before = a.loop_spec.as_ref().unwrap().next_due;
-        assert!(a.update(Msg::Tick).is_empty());
-        assert_eq!(a.loop_spec.as_ref().unwrap().next_due, before);
-        // Turn ends; the still-due loop fires on the next tick.
-        a.update(agent(AgentEvent::TurnFinished {
-            turn_id: Uuid::new_v4(),
+        a.update(agent(AgentEvent::Loops(vec![active(
+            1, "every 5m", "look",
+        )])));
+        assert_eq!(a.loops.len(), 1);
+        a.update(agent(AgentEvent::Crew(CrewEvent::MemberSpawned {
+            name: "ashford#1".into(),
+            model: "m".into(),
+        })));
+        a.update(agent(AgentEvent::AssistantText {
+            delta: "Hello ".into(),
         }));
-        assert_eq!(a.update(Msg::Tick), vec![Effect::Submit("p".into())]);
-    }
+        a.update(agent(AgentEvent::Crew(CrewEvent::Message {
+            from: Addr::Member("ashford#1".into()),
+            to: Addr::User,
+            text: "Two things:\n- one\n- two".into(),
+            thread: Uuid::new_v4(),
+        })));
+        a.update(agent(AgentEvent::AssistantText {
+            delta: "there".into(),
+        }));
+        assert!(
+            matches!(a.cells.last(), Some(Cell::Assistant(t)) if t == "Hello there"),
+            "{:?}",
+            a.cells
+        );
+        let line = a
+            .cells
+            .iter()
+            .find_map(|c| match c {
+                Cell::Crew(l) => Some(l.clone()),
+                _ => None,
+            })
+            .expect("the report shows");
+        assert_eq!(line.text, "Two things:\n- one\n- two");
+        assert_eq!(line.note, None);
+        assert_eq!(line.from_color, Some(a.member_color("ashford")));
 
-    #[test]
-    fn tick_does_not_fire_before_due() {
-        let mut a = app();
-        a.loop_spec = Some(LoopSpec {
-            prompt: "p".into(),
-            every: Duration::from_secs(300),
-            next_due: Instant::now() + Duration::from_secs(300),
-        });
-        assert!(a.update(Msg::Tick).is_empty());
-        assert!(a.cells.is_empty());
+        a.update(agent(AgentEvent::Crew(CrewEvent::MemberRemoved(
+            "ashford#1".into(),
+        ))));
+        a.update(agent(AgentEvent::Loops(vec![])));
+        assert!(a.roster.is_empty() && a.loops.is_empty());
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 use std::time::Duration;
 
+/// The shortest interval.
+pub const MIN: Duration = Duration::from_secs(5);
+
 pub fn parse(s: &str) -> Result<Duration, String> {
     let s = s.trim();
     let (digits, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
@@ -17,17 +20,21 @@ pub fn parse(s: &str) -> Result<Duration, String> {
         "h" | "hr" | "hrs" => value * 3600,
         _ => return Err(format!("bad interval unit `{unit}` — use s, m, or h")),
     };
-    const MIN: u64 = 5;
-    if seconds < MIN {
-        return Err(format!("interval too short — minimum {MIN}s"));
+    let every = Duration::from_secs(seconds);
+    if every < MIN {
+        return Err(format!("interval too short — minimum {}", display(MIN)));
     }
-    Ok(Duration::from_secs(seconds))
+    Ok(every)
 }
 
 /// Compact display: 300s -> "5m".
 pub fn display(d: Duration) -> String {
     let secs = d.as_secs();
-    if secs.is_multiple_of(3600) {
+    if secs >= 86_400 && secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else if secs > 3600 && !secs.is_multiple_of(3600) && secs.is_multiple_of(60) {
+        format!("{}h{}m", secs / 3600, secs % 3600 / 60)
+    } else if secs.is_multiple_of(3600) {
         format!("{}h", secs / 3600)
     } else if secs.is_multiple_of(60) {
         format!("{}m", secs / 60)
@@ -61,5 +68,7 @@ mod tests {
         assert_eq!(display(Duration::from_secs(300)), "5m");
         assert_eq!(display(Duration::from_secs(3600)), "1h");
         assert_eq!(display(Duration::from_secs(45)), "45s");
+        assert_eq!(display(Duration::from_secs(5400)), "1h30m");
+        assert_eq!(display(Duration::from_secs(86_400)), "1d");
     }
 }

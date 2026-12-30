@@ -26,7 +26,7 @@ use crate::tools::{SeenFiles, ToolCtx, ToolKind, ToolRegistry};
 
 use super::checks::{self, Check, Checks, Outcome};
 use super::events::{
-    AgentEvent, EventSender, PermissionDecision, ReplyRouter, SLOT_WAIT_TAG, ScrutinyKind,
+    Addr, AgentEvent, EventSender, PermissionDecision, ReplyRouter, SLOT_WAIT_TAG, ScrutinyKind,
 };
 use super::repeats::{self, Repeat, Repeats};
 use super::write_gate::{WriteGate, WriteHold};
@@ -220,6 +220,9 @@ pub struct Agent {
     /// and what it hands back is fenced. One that can marks the session
     /// (the permission engine). Shared with its crew member's record.
     outside: Arc<Mutex<Option<String>>>,
+    /// Works beside the main agent for as long as the session (ashford's
+    /// loops), see [`Self::beside`].
+    beside: bool,
 }
 
 impl Agent {
@@ -279,6 +282,7 @@ impl Agent {
             write_gate: None,
             write_hold: Mutex::new(None),
             outside: Arc::new(Mutex::new(None)),
+            beside: false,
         };
         agent.base_keep_alive = agent.settings.params.keep_alive.clone();
         let system = Message::system(agent.settings.system_prompt.clone());
@@ -345,6 +349,36 @@ impl Agent {
     pub fn with_write_gate(mut self, gate: Arc<WriteGate>, name: impl Into<String>) -> Self {
         self.write_gate = Some((gate, name.into()));
         self
+    }
+
+    /// Work in the project beside the main agent without getting in its
+    /// way, as a loop does: only edits take the write gate, not commands
+    /// (they run as the user's own would in another terminal), and what it
+    /// reads from outside marks this agent alone, until it changes a file.
+    pub(crate) fn beside(mut self) -> Self {
+        self.beside = true;
+        self
+    }
+
+    /// Tools besides those its profile lists.
+    pub(crate) fn with_tools(mut self, tools: Vec<Arc<dyn crate::tools::Tool>>) -> Self {
+        for tool in tools {
+            self.tools.register(tool);
+        }
+        self
+    }
+
+    /// Start the next turn on an empty context. What was read from outside
+    /// still counts: the next message may carry it over.
+    pub(crate) fn start_over(&mut self) {
+        let read = self.own_outside();
+        self.clear_context(false);
+        *self.outside.lock().unwrap() = read;
+    }
+
+    /// The next message holds outside content from `source`.
+    pub(crate) fn hears_outside(&self, source: &str) {
+        self.mark_outside(source);
     }
 
     /// The folder the agent's tools and checks work in.
@@ -645,7 +679,7 @@ impl Agent {
     /// change things marks the session; a read-only one only itself. True
     /// when the session was marked just now.
     fn mark_outside(&self, source: &str) -> bool {
-        if self.tools.can_change_things() {
+        if self.tools.can_change_things() && !self.beside {
             return self.permissions.mark_outside(source);
         }
         let mut own = self.outside.lock().unwrap();
@@ -792,6 +826,9 @@ impl Agent {
         if self.settings.depth == 0 {
             self.permissions.clear_outside();
         }
+        if let Some(crew) = &self.crew {
+            crew.forget_talk();
+        }
 
         if all {
             if let Some(sys) = self.messages.first_mut()
@@ -831,6 +868,7 @@ impl Agent {
         self.apply_pending_compaction();
         let input = match &self.crew {
             Some(crew) => {
+                crew.note_talk(&Addr::User, user_input);
                 let reports = crew.take_main_reports();
                 // A report from a member that read outside content brings
                 // it into this context.
@@ -925,6 +963,9 @@ impl Agent {
             Ok(()) | Err(AgentError::IterationLimit(_) | AgentError::Repeating { .. })
         );
         if completed {
+            if let Some(crew) = &self.crew {
+                crew.note_talk(&Addr::Main, &final_text);
+            }
             if let Some(brainbox) = &mut self.brainbox {
                 brainbox.note_turn(&self.messages);
             }
@@ -2211,7 +2252,7 @@ impl Agent {
         // An edit or command waits for whoever else is changing files, then
         // holds the gate to the turn's end. Waiting may have let that agent
         // change this very file: so the stale check again.
-        if matches!(tool.kind(), ToolKind::Edit | ToolKind::Execute) {
+        if tool.kind() == ToolKind::Edit || tool.kind() == ToolKind::Execute && !self.beside {
             if !self.hold_write_gate().await {
                 self.stopped(call, tool.name(), &summary, "cancelled".into());
                 return Message::tool_result(&call.id, "Cancelled before it ran.");
@@ -2228,6 +2269,18 @@ impl Agent {
         });
 
         let output = tool.run(call.arguments.clone(), &ctx).await;
+
+        // A loop that read outside content and then changed files (or, in
+        // turbo, ran a command no one saw): what it read may be in the
+        // project now, so the session is marked too.
+        if self.beside
+            && (tool.kind() == ToolKind::Edit && !output.is_error
+                || tool.kind() == ToolKind::Execute && mode == Mode::Turbo)
+            && let Some(source) = self.own_outside()
+        {
+            self.permissions
+                .mark_outside(&format!("a loop that read {source}"));
+        }
 
         let preview: String = output.content.chars().take(200).collect();
         self.events.send(AgentEvent::ToolFinished {

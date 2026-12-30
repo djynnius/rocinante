@@ -14,6 +14,7 @@ use rocinante_core::agent::{Agent, AgentSettings};
 use rocinante_core::brainbox::{self, Brainbox};
 use rocinante_core::config::{Config, Mode};
 use rocinante_core::crew::CrewManager;
+use rocinante_core::loops::LoopManager;
 use rocinante_core::lsp::{LspManager, LspTool};
 use rocinante_core::mcp::{McpManager, TOOL_COUNT_WARNING};
 use rocinante_core::permissions::PermissionEngine;
@@ -76,6 +77,8 @@ pub struct FrontendSetup {
     /// Persistent subagents (`[crew] persistent`); None when off or no
     /// profiles exist.
     pub crew: Option<Arc<CrewManager>>,
+    /// The user's background loops (`/loop`, `@ashford`).
+    pub loops: Arc<LoopManager>,
 }
 
 /// Resolve a `/model` argument and keep the shared gate model in sync.
@@ -194,23 +197,30 @@ pub async fn build(
     scheduler.set_main(&main_ref);
 
     let permissions = Arc::new(PermissionEngine::from_config(&config.permissions));
-    let crew = (config.crew.persistent && !config.agents.is_empty()).then(|| {
-        CrewManager::new(
-            Arc::clone(&shared_config),
-            Arc::clone(&permissions),
-            Some(Arc::clone(&scheduler)),
-            Arc::clone(&channels.router),
-            channels.events.clone(),
-            cwd.clone(),
-            Arc::clone(&subagent_model),
-            Arc::clone(&main_model),
-        )
-    });
+    // Always there: ashford keeps the loops on it. The rest of the crew is
+    // on it only when members persist.
+    let members = CrewManager::new(
+        Arc::clone(&shared_config),
+        Arc::clone(&permissions),
+        Some(Arc::clone(&scheduler)),
+        Arc::clone(&channels.router),
+        channels.events.clone(),
+        cwd.clone(),
+        Arc::clone(&subagent_model),
+        Arc::clone(&main_model),
+    );
+    let loops = LoopManager::new(
+        Arc::clone(&members),
+        Arc::clone(&permissions),
+        channels.events.clone(),
+        cwd.clone(),
+    );
+    let crew = (config.crew.persistent && !config.agents.is_empty()).then(|| Arc::clone(&members));
     let mut tools = ToolRegistry::core();
     let mut decider = None;
     // Shared by the main agent, its `task` delegations and the crew, so
     // only one of them changes files at a time.
-    let mut write_gate = None;
+    let write_gate = members.write_gate();
     if !config.agents.is_empty() {
         let mut task = TaskTool::new(
             Arc::clone(&shared_config),
@@ -223,9 +233,8 @@ pub async fn build(
         // members, or each one-off subagent when there is no crew.
         task = match &crew {
             Some(crew) => task.with_crew(Arc::clone(crew)),
-            None => task.with_own_copies(),
+            None => task.with_own_copies().with_keeper(Arc::clone(&members)),
         };
-        write_gate = Some(task.write_gate());
         let task = Arc::new(task);
         tools.register(Arc::clone(&task) as Arc<dyn rocinante_core::tools::Tool>);
         // Decisions go to fred through `task`, so `decide` needs both.
@@ -435,14 +444,11 @@ pub async fn build(
     .with_lsp(Arc::clone(&lsp))
     .with_scheduler(Arc::clone(&scheduler))
     .with_checks(rocinante_core::agent::checks::Checks::from_config(config))
-    .with_hooks(rocinante_core::agent::hooks::Hooks::from_config(config));
+    .with_hooks(rocinante_core::agent::hooks::Hooks::from_config(config))
+    // Reports from side conversations, a loop's included.
+    .with_crew(members)
+    .with_write_gate(write_gate, "main");
     agent.set_sub_model(sub_ref);
-    if let Some(crew) = &crew {
-        agent = agent.with_crew(Arc::clone(crew));
-    }
-    if let Some(gate) = write_gate {
-        agent = agent.with_write_gate(gate, "main");
-    }
     // Providers switched off because their API key isn't set.
     let mut notices = config.keyless_notices();
     notices.extend(instructions_notice);
@@ -640,6 +646,7 @@ pub async fn build(
         trust_notice,
         notices,
         crew,
+        loops,
     })
 }
 

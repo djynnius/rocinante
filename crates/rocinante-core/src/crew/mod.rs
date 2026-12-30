@@ -14,10 +14,10 @@ mod copy;
 mod merge;
 pub(crate) mod own_copy;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -33,7 +33,8 @@ use crate::agent::subagent::{
 };
 use crate::agent::write_gate::{WriteGate, WriteHold};
 use crate::agent::{Agent, Interrupter};
-use crate::config::Config;
+use crate::config::{ASHFORD, AgentProfileConfig, Config};
+use crate::loops::LoopManager;
 use crate::permissions::PermissionEngine;
 use crate::provider_factory;
 use crate::scheduler::Scheduler;
@@ -67,6 +68,28 @@ struct Job {
     /// the job runs under that hold, on its delegates gate, ahead of any
     /// job of this member's still waiting for the gate.
     lent: Option<Arc<WriteGate>>,
+    /// One run of a loop: its keeper takes the reply and says what of it
+    /// is worth showing.
+    run: Option<LoopRun>,
+}
+
+/// How a loop's run starts.
+#[derive(Default)]
+pub(crate) struct LoopRun {
+    /// On an empty context, so the work is done again instead of answered
+    /// from the last run's results.
+    pub fresh: bool,
+    /// Where the message holds outside content from.
+    pub read: Option<String>,
+}
+
+/// The profile a member is built from: `ashford#2`, the ashford who keeps
+/// loop 2, is an ashford.
+fn profile_name(name: &str) -> &str {
+    match name.split_once('#') {
+        Some((base, _)) if base == ASHFORD => base,
+        _ => name,
+    }
 }
 
 enum Envelope {
@@ -95,12 +118,17 @@ struct MemberShared {
     /// Where the member read outside content, when it is read-only (its
     /// agent's own record): its replies to the main agent are fenced.
     outside: Arc<Mutex<Option<String>>>,
+    /// Removed: what is left of its last turn shows nowhere.
+    gone: AtomicBool,
     frontend: EventSender,
 }
 
 impl MemberShared {
     fn set_status(&self, status: MemberStatus) {
         self.status.send_replace(status.clone());
+        if self.gone.load(Ordering::SeqCst) {
+            return;
+        }
         self.frontend.send(AgentEvent::Crew(CrewEvent::Status {
             name: self.name.clone(),
             status,
@@ -150,6 +178,11 @@ pub struct CrewManager {
     members: Mutex<HashMap<String, MemberHandle>>,
     /// Reports waiting for the main agent's next turn: (member, text).
     main_reports: Arc<Mutex<Vec<CrewReport>>>,
+    /// The user's loops: ashford's tools and instructions come from here.
+    loops: OnceLock<Weak<LoopManager>>,
+    /// The end of the main conversation, so a loop started in the middle of
+    /// it knows what "the build" is.
+    talk: Mutex<VecDeque<(Addr, String)>>,
     /// Test seam: run every member on this provider.
     provider_override: Option<Arc<dyn rocinante_providers::Provider>>,
 }
@@ -185,6 +218,8 @@ impl CrewManager {
             copies,
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
+            loops: OnceLock::new(),
+            talk: Mutex::new(VecDeque::new()),
             provider_override: None,
         })
     }
@@ -197,13 +232,26 @@ impl CrewManager {
         provider: Arc<dyn rocinante_providers::Provider>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(1024);
+        let permissions = Arc::new(PermissionEngine::from_config(&Default::default()));
+        Self::sending_to(config, provider, events, permissions, std::env::temp_dir())
+    }
+
+    /// [`Self::on_provider`], with its events, permissions and folder.
+    #[cfg(test)]
+    pub(crate) fn sending_to(
+        config: Arc<Config>,
+        provider: Arc<dyn rocinante_providers::Provider>,
+        events: broadcast::Sender<AgentEvent>,
+        permissions: Arc<PermissionEngine>,
+        cwd: PathBuf,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
-            permissions: Arc::new(PermissionEngine::from_config(&Default::default())),
+            permissions,
             scheduler: None,
             router: Arc::new(ReplyRouter::default()),
             events: EventSender::new(events),
-            cwd: std::env::temp_dir(),
+            cwd,
             max_idle: Duration::from_secs(3600),
             pinned_model: Arc::new(std::sync::Mutex::new(None)),
             main_model: Arc::new(std::sync::Mutex::new("mock".into())),
@@ -211,6 +259,8 @@ impl CrewManager {
             copies: None,
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
+            loops: OnceLock::new(),
+            talk: Mutex::new(VecDeque::new()),
             provider_override: Some(provider),
         })
     }
@@ -219,6 +269,57 @@ impl CrewManager {
     /// ephemeral `task` path.
     pub fn write_gate(&self) -> Arc<WriteGate> {
         Arc::clone(&self.write_gate)
+    }
+
+    pub(crate) fn set_loops(&self, loops: Weak<LoopManager>) {
+        let _ = self.loops.set(loops);
+    }
+
+    /// Remember the end of the main conversation (see [`Self::recent_talk`]).
+    pub(crate) fn note_talk(&self, who: &Addr, text: &str) {
+        const KEEP: usize = 4;
+        const MAX_CHARS: usize = 500;
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let mut short: String = text.chars().take(MAX_CHARS).collect();
+        if short.len() < text.len() {
+            short.push('…');
+        }
+        let mut talk = self.talk.lock().unwrap();
+        talk.push_back((who.clone(), short));
+        while talk.len() > KEEP {
+            talk.pop_front();
+        }
+    }
+
+    /// `/clear`: the conversation is gone.
+    pub(crate) fn forget_talk(&self) {
+        self.talk.lock().unwrap().clear();
+    }
+
+    /// The last few messages between the user and the main agent.
+    pub(crate) fn recent_talk(&self) -> String {
+        let talk = self.talk.lock().unwrap();
+        talk.iter()
+            .map(|(who, text)| match who {
+                Addr::User => format!("User: {text}"),
+                _ => format!("Main agent: {text}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The profile member `name` is built from.
+    fn profile_of(&self, name: &str) -> Option<AgentProfileConfig> {
+        let name = profile_name(name);
+        // Loops need ashford even with the built-in crew switched off.
+        self.config
+            .agents
+            .get(name)
+            .cloned()
+            .or_else(|| (name == ASHFORD).then(crate::config::ashford))
     }
 
     /// The `decide` tool, so fred settles lines a member's copy and the
@@ -273,13 +374,18 @@ impl CrewManager {
     /// The user talks to a member (`@name text`). Returns at once; the reply
     /// arrives as a `CrewEvent::Message`.
     pub fn send_from_user(&self, name: &str, text: &str) -> Result<(), String> {
-        let thread = Uuid::new_v4();
         self.events.send(AgentEvent::Crew(CrewEvent::Message {
             from: Addr::User,
             to: Addr::Member(name.to_string()),
             text: text.to_string(),
-            thread,
+            thread: Uuid::new_v4(),
         }));
+        self.send_unshown(name, text)
+    }
+
+    /// [`Self::send_from_user`] without the message showing: it is
+    /// Rocinante's wording of what the user asked for.
+    pub(crate) fn send_unshown(&self, name: &str, text: &str) -> Result<(), String> {
         self.enqueue(
             name,
             None,
@@ -287,14 +393,55 @@ impl CrewManager {
                 id: Uuid::new_v4(),
                 from: Addr::User,
                 text: text.to_string(),
-                thread,
+                thread: Uuid::new_v4(),
                 reply: None,
             },
             None,
             None,
             false,
             None,
+            None,
         )
+    }
+
+    /// One run of the loop `name` keeps: its reply, which shows nowhere.
+    pub(crate) async fn run_loop(
+        &self,
+        name: &str,
+        run: LoopRun,
+        prompt: &str,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        self.size_member(name, None).await?;
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(
+            name,
+            None,
+            CrewMsg {
+                id: Uuid::new_v4(),
+                from: Addr::User,
+                text: prompt.to_string(),
+                thread: Uuid::new_v4(),
+                reply: Some(tx),
+            },
+            None,
+            Some(cancel),
+            false,
+            None,
+            Some(run),
+        )?;
+        rx.await.unwrap_or_else(|_| Err("subagent stopped".into()))
+    }
+
+    /// End member `name` for good: its turn, its queue and its context.
+    pub(crate) fn remove(&self, name: &str) {
+        self.stop(name);
+        let handle = self.members.lock().unwrap().remove(name);
+        if let Some(handle) = handle {
+            handle.shared.gone.store(true, Ordering::SeqCst);
+            self.events
+                .send(AgentEvent::Crew(CrewEvent::MemberRemoved(name.to_string())));
+        }
     }
 
     /// `@name report`: the member summarizes its conversation for the main
@@ -320,6 +467,7 @@ impl CrewManager {
             None,
             None,
             true,
+            None,
             None,
         )
     }
@@ -378,6 +526,7 @@ impl CrewManager {
             Some(cancel.clone()),
             false,
             lent,
+            None,
         )?;
         tokio::select! {
             r = rx => r.unwrap_or_else(|_| Err("subagent stopped".into())),
@@ -393,7 +542,7 @@ impl CrewManager {
         if self.provider_override.is_some() {
             return Ok(());
         }
-        let Some(profile) = self.config.agents.get(name).cloned() else {
+        let Some(profile) = self.profile_of(name) else {
             return Ok(()); // ensure_member names the problem
         };
         let pinned = self.pinned_model.lock().unwrap().clone();
@@ -429,9 +578,14 @@ impl CrewManager {
     /// Where member `name` read outside content, when it is read-only and
     /// has: what it tells the main agent is fenced.
     pub(crate) fn outside_of(&self, name: &str) -> Option<String> {
+        self.read_by(name)
+            .map(|source| format!("{name}, who read {source}"))
+    }
+
+    /// Where member `name` read outside content, by its own record.
+    pub(crate) fn read_by(&self, name: &str) -> Option<String> {
         let members = self.members.lock().unwrap();
-        let read = members.get(name)?.shared.outside.lock().unwrap().clone();
-        read.map(|source| format!("{name}, who read {source}"))
+        members.get(name)?.shared.outside.lock().unwrap().clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -444,6 +598,7 @@ impl CrewManager {
         cancel: Option<CancellationToken>,
         report_to_main: bool,
         lent: Option<Arc<WriteGate>>,
+        run: Option<LoopRun>,
     ) -> Result<(), String> {
         let (inbox, lent_inbox, shared) = self.ensure_member(name, model_override)?;
         let job = Box::new(Job {
@@ -453,6 +608,7 @@ impl CrewManager {
             report_to_main,
             generation: shared.generation.load(Ordering::SeqCst),
             lent,
+            run,
         });
         shared.queued.fetch_add(1, Ordering::SeqCst);
         if !matches!(*shared.status.borrow(), MemberStatus::Idle) {
@@ -479,17 +635,12 @@ impl CrewManager {
         name: &str,
         model_override: Option<&str>,
     ) -> Result<MemberChannels, String> {
-        let profile = self
-            .config
-            .agents
-            .get(name)
-            .ok_or_else(|| {
-                format!(
-                    "no crew member `{name}` — members: {}",
-                    self.profiles().join(", ")
-                )
-            })?
-            .clone();
+        let mut profile = self.profile_of(name).ok_or_else(|| {
+            format!(
+                "no crew member `{name}` — members: {}",
+                self.profiles().join(", ")
+            )
+        })?;
         // Same priority as a one-off subagent on every message: pin, then
         // the call's override, then the profile. A different answer than the
         // running member's model respawns it.
@@ -528,11 +679,28 @@ impl CrewManager {
             resolved.model.model.clone(),
             params.clone(),
         );
+        // Ashford keeps the loops, and each loop has an ashford of its own.
+        let part = (profile_name(name) == ASHFORD)
+            .then(|| self.loops.get().and_then(Weak::upgrade))
+            .flatten()
+            .map(|loops| loops.part_of(name));
+        if let Some(part) = &part {
+            let own = profile
+                .system_prompt
+                .take()
+                .unwrap_or_else(|| format!("You are {ASHFORD}: {}.", profile.description));
+            profile.system_prompt = Some(format!("{own}\n\n{}", part.prompt));
+            // Setting loops up needs no edits, and the main agent may be
+            // waiting for that with its write turn held.
+            if name == ASHFORD {
+                profile.tools.retain(|t| t != "edit" && t != "write");
+            }
+        }
         let (tx, rx) = broadcast::channel::<AgentEvent>(1024);
-        let agent = build_subagent(
+        let mut agent = build_subagent(
             &self.config,
             &self.permissions,
-            name,
+            profile_name(name),
             &profile,
             resolved,
             params,
@@ -542,6 +710,19 @@ impl CrewManager {
             Arc::clone(&self.router),
             self.scheduler.as_ref(),
         );
+        let beside = part.is_some();
+        if let Some(part) = part {
+            agent = agent
+                .beside()
+                .with_write_gate(Arc::clone(&self.write_gate), name)
+                .with_tools(part.tools);
+        }
+        // A loop outlives any quiet spell between its runs.
+        let max_idle = if name == profile_name(name) {
+            self.max_idle
+        } else {
+            Duration::from_secs(365 * 24 * 3600)
+        };
         let (status_tx, _) = watch::channel(MemberStatus::Idle);
         // A model change: what the old member read comes over in its
         // summary.
@@ -565,6 +746,7 @@ impl CrewManager {
             sink: Mutex::new(None),
             shown_as: Mutex::new(None),
             outside,
+            gone: AtomicBool::new(false),
             frontend: self.events.clone(),
         });
         // A model change: the old member hands its transcript over once
@@ -584,8 +766,10 @@ impl CrewManager {
             MemberRun {
                 shared: Arc::clone(&shared),
                 frontend: self.events.clone(),
-                max_idle: self.max_idle,
-                writes: profile_writes(&profile),
+                max_idle,
+                // Beside the main agent: in the project itself, with only
+                // edits taking the gate (`Agent::beside`).
+                writes: profile_writes(&profile) && !beside,
                 write_gate: Arc::clone(&self.write_gate),
                 copies: self.copies.clone(),
                 project: self.cwd.clone(),
@@ -808,13 +992,23 @@ async fn run_picked(agent: &mut Agent, ctx: &mut MemberRun, mut job: Job, hold: 
 /// The job's turn; the first one after a model change starts from its
 /// predecessor's summary.
 async fn work_on(agent: &mut Agent, ctx: &mut MemberRun, job: &mut Job) -> Result<String, String> {
-    if let Some(rx) = ctx.carry.take()
+    // A run that starts afresh has no use for what an earlier model did.
+    let fresh = job.run.as_ref().is_some_and(|run| run.fresh);
+    if let Some(rx) = ctx.carry.take().filter(|_| !fresh)
         && let Some(summary) = carried_summary(rx, ctx).await
     {
         job.msg.text = format!(
             "Context carried over from your earlier work this session (summarized):\n{summary}\n\n---\n\n{}",
             job.msg.text
         );
+    }
+    if let Some(run) = &job.run {
+        if run.fresh {
+            agent.start_over();
+        }
+        if let Some(source) = &run.read {
+            agent.hears_outside(source);
+        }
     }
     run_job(
         agent,
@@ -828,6 +1022,13 @@ async fn work_on(agent: &mut Agent, ctx: &mut MemberRun, job: &mut Job) -> Resul
 
 /// Send the job's reply where it goes and settle the member's status.
 fn finish(ctx: &MemberRun, job: Job, result: Result<String, String>) {
+    if job.run.is_some() {
+        if let Some(tx) = job.msg.reply {
+            let _ = tx.send(result);
+        }
+        settle_status(ctx);
+        return;
+    }
     let name = ctx.shared.name.clone();
     let reply = match &result {
         Ok(t) => t.clone(),
@@ -1189,6 +1390,8 @@ pub(crate) mod tests {
             copies: None,
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
+            loops: OnceLock::new(),
+            talk: Mutex::new(VecDeque::new()),
             provider_override: Some(Arc::new(Counting { delay })),
             config,
         };
@@ -1448,6 +1651,8 @@ pub(crate) mod tests {
             copies: Some(Copies::at(root.to_path_buf())),
             members: Mutex::new(HashMap::new()),
             main_reports: Arc::new(Mutex::new(Vec::new())),
+            loops: OnceLock::new(),
+            talk: Mutex::new(VecDeque::new()),
             provider_override: Some(provider),
             config,
         };

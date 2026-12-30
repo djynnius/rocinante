@@ -54,7 +54,8 @@ impl Rule {
             return true; // bare tool rule matches all calls
         };
         match tool_name.to_ascii_lowercase().as_str() {
-            "bash" => {
+            // A loop's listener is a command too.
+            "bash" | "start_listener" => {
                 let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                 command_matches(matcher, command)
             }
@@ -129,6 +130,13 @@ mod tests {
         );
         assert!(Rule::parse("Bash(unclosed").is_none());
         assert!(Rule::parse("").is_none());
+    }
+
+    #[test]
+    fn a_listener_is_matched_by_its_command() {
+        let rule = Rule::parse("start_listener(tail:*)").unwrap();
+        assert!(rule.matches("start_listener", &json!({"command": "tail -F app.log"})));
+        assert!(!rule.matches("start_listener", &json!({"command": "nc -l 9000"})));
     }
 
     #[test]

@@ -294,7 +294,7 @@ impl PermissionEngine {
     /// path; for `web_fetch` the site.
     pub fn remember_allow(&self, tool_name: &str, args: &serde_json::Value) {
         let matcher = match tool_name.to_ascii_lowercase().as_str() {
-            "bash" => args
+            "bash" | "start_listener" => args
                 .get("command")
                 .and_then(|v| v.as_str())
                 .map(String::from),
