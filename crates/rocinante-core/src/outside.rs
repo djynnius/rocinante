@@ -126,7 +126,8 @@ fn urls_in(command: &str) -> Vec<(String, bool)> {
     out
 }
 
-fn is_local(host: &str) -> bool {
+/// Whether `host` is this machine: what it serves is the user's own.
+pub(crate) fn is_local(host: &str) -> bool {
     crate::browser::guard::is_loopback(host) || host == "0.0.0.0"
 }
 

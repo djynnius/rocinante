@@ -255,7 +255,7 @@ pub fn builtin_agents() -> Vec<(&'static str, AgentProfileConfig)> {
         system_prompt: Some(prompt.to_string()),
     };
     // Read-only, and the web too: the explorer and the captain look things
-    // up outside the project.
+    // up outside the project, as the main agent does.
     let with_web = |mut profile: AgentProfileConfig| {
         profile
             .tools

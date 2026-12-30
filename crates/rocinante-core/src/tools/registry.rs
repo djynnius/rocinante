@@ -11,7 +11,8 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
-    /// The standard toolset for a main agent.
+    /// The main agent's standard tools, which a subagent profile's `tools`
+    /// list picks from.
     pub fn core() -> Self {
         let mut r = Self::default();
         r.register(Arc::new(super::ReadTool));
@@ -20,14 +21,6 @@ impl ToolRegistry {
         r.register(Arc::new(super::BashTool));
         r.register(Arc::new(super::GrepTool));
         r.register(Arc::new(super::GlobTool));
-        r
-    }
-
-    /// What a subagent profile's `tools` list picks from: the core tools
-    /// and the web (`web_search`, `web_fetch`), which the main agent goes
-    /// without (it has `bash`).
-    pub fn for_profiles() -> Self {
-        let mut r = Self::core();
         r.register(Arc::new(super::WebSearchTool));
         r.register(Arc::new(super::WebFetchTool));
         r

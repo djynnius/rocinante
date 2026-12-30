@@ -43,6 +43,7 @@ Rules:
 - When a command or edit fails, read the error and try a different approach.
 - Keep your text responses short. Report what you did and what you found.
 - When the task is done, summarize the outcome in one or two sentences.
+- For facts from outside the project (docs, versions, error messages), search with web_search and read pages with web_fetch, not with curl. Give the address of every page you used.
 - Questions about Rocinante itself (its commands, config, models, crew): load the rocinante-help skill and answer from its guide.
 - When the user wants decisions made (pick between options, answer yes/no or true/false questions, rate or score something, choose values): load the decisions skill and follow it.
 - {data_rule}
@@ -307,6 +308,15 @@ mod tests {
         assert!(p.contains("add alias kimiko"), "request text missing");
         if dirs::home_dir().is_some() {
             assert!(!p.contains("~/"), "must embed the absolute path, not ~");
+        }
+    }
+
+    #[test]
+    fn the_web_is_read_with_its_own_tools() {
+        let p = system_prompt("/tmp", Mode::Normal, "linux");
+        assert!(p.contains("web_search") && p.contains("web_fetch"));
+        for tool in ["web_search", "web_fetch"] {
+            assert!(crate::tools::ToolRegistry::core().get(tool).is_some());
         }
     }
 

@@ -35,7 +35,8 @@ Full documentation: **[djynnius.github.io/rocinante](https://djynnius.github.io/
 ## Features
 
 - **Agent loop** with core tools: `read`, `write`, `edit`, `bash`, `grep`,
-  `glob` (ripgrep engine built in, `.gitignore`-aware)
+  `glob` (ripgrep engine built in, `.gitignore`-aware), `web_search` and
+  `web_fetch`
 - **Delegation**: a `task` tool exposing subagent profiles from your config —
   the main agent decides when to hand work to a scout model, a cloud
   heavyweight, or any other configured specialist. A startup model inventory
@@ -99,9 +100,9 @@ Full documentation: **[djynnius.github.io/rocinante](https://djynnius.github.io/
   the `threejs` skill builds 3D scenes and charts, `vuejs` builds
   single-page apps and tools; both open with a double-click, need no
   internet, and are checked in a headless browser before the agent reports
-- **Web research**: models browse the internet through the `bash` tool —
-  search, fetch, extract, verify, and cite — and `miller` (the researcher)
-  does it inside deep-research fan-outs
+- **Web research**: `web_search` and `web_fetch` are built in (no key
+  needed), so the main agent searches the web, reads pages and names its
+  sources; `miller` (the researcher) does it inside deep-research fan-outs
 - **Data science & ML, not just code**: EDA, statistical modeling, SQL/
   DuckDB analytics, data wrangling, medallion lakehouses (bronze → silver
   star schemas → DuckLake), a full supervised-ML workflow (preprocessing →

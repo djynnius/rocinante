@@ -825,13 +825,17 @@ config:
 | `ashford` | Watchman — keeps your loops: starts, lists and stops them, and each loop has an ashford of its own (see Loops) |
 | `fred` | Decider — answers many questions at once, on his own model if you give him one (see Decisions) |
 
-`naomi` and `holden` search the web and read pages with two read-only
-tools, `web_search` (DuckDuckGo, no key needed) and `web_fetch` (a page as
-plain text, its links after it), and name the pages they used. They stay
-read-only: neither can change a file or run a command. Any profile gets them
-by listing `"web_search", "web_fetch"` in its `tools`; the main agent and
-the members with `bash` use the `web-research` skill instead. What they read
-is outside content (see Outside content).
+The main agent, `naomi`, `holden` and `ashford` search the web and read
+pages with two read-only tools, `web_search` (DuckDuckGo, no key needed) and
+`web_fetch` (a page as plain text, its links after it), and name the pages
+they used. `naomi` and `holden` stay read-only: neither can change a file or
+run a command. Any profile gets the tools by listing `"web_search",
+"web_fetch"` in its `tools`; the other members with `bash` use the
+`web-research` skill instead. What they read is outside content, and when the
+main agent reads some, auto mode starts asking before commands (see Outside
+content). To look something up without that, ask holden in the crew pane
+(`@holden …`). To keep the web tools from being used at all, add
+`"web_search"` and `"web_fetch"` to `deny` under `[permissions]`.
 
 The crew know each other. Every member is told the roster and that `holden`
 is the captain of the Rocinante, so a member asked about something that is
@@ -1294,8 +1298,8 @@ review-before-install rule), and troubleshooting.
 All written as explicit checklists so even small local models follow them:
 
 - **Research & writing**: `deep-research` (parallel `naomi`/`miller`
-  fan-out, verify, synthesize), `web-research` (search/fetch/cite the
-  internet via curl), `proof-reading`, `plagiarism-check`, `peer-review`,
+  fan-out, verify, synthesize), `web-research` (JSON APIs, downloads, and
+  the web via curl for agents without the web tools), `proof-reading`, `plagiarism-check`, `peer-review`,
   `quarto` (reproducible .qmd reports and slides)
 - **Coding**: `code-review`, `debugging`, `writing-tests`, `git-rescue`
   (safe recovery from git mistakes + merge conflicts, with recommended
@@ -1842,7 +1846,8 @@ Rocinante does not leave it to the model:
 What counts as outside: a `bash` command that fetches from another machine
 (`curl`, `wget`, `gh`, `ssh`, `git clone`, a script naming an `https://`
 URL), except requests to `localhost`; every `web_search` and `web_fetch`
-result; and every MCP tool result. The browser only opens this project's own
+result, except a page your own machine serves (`http://localhost:3000`); and
+every MCP tool result. The browser only opens this project's own
 pages, so it doesn't count.
 
 **Who it marks.** An agent that can change things (the main agent, a crew

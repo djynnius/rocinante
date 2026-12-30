@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The main agent has `web_search` and `web_fetch` too: it looks things up and
+  reads pages without `curl`, so without asking to run a command, and in plan
+  mode as well. As before, once it has read outside content, auto mode asks
+  before commands until `/clear`. `deny = ["web_search", "web_fetch"]` keeps
+  every agent from using them.
+
+### Changed
+
+- `web_fetch` of a page your own machine serves (`http://localhost:3000`) no
+  longer counts as outside content, as with `curl`.
+
 ## [1.20.0] — 2026-12-30
 
 Loops run in the background. Each `/loop` has an agent of its own, so it no

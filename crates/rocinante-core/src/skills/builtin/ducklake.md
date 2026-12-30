@@ -11,7 +11,7 @@ A DuckLake = one catalog database (metadata) + a directory of Parquet files (dat
 ```bash
 duckdb -c "INSTALL ducklake; SELECT extension_name, installed_version FROM duckdb_extensions() WHERE extension_name='ducklake';"
 ```
-   If any snippet below errors on syntax, fetch the current docs with the `web-research` skill (`https://ducklake.select/docs`) instead of guessing variations.
+   If any snippet below errors on syntax, read the current docs (`https://ducklake.select/docs`) with `web_fetch`, or the `web-research` skill when you have no such tool, instead of guessing variations.
 
 2. **Create / open a lake** (ATTACH auto-loads the extension after INSTALL):
 ```bash

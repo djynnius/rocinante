@@ -278,7 +278,7 @@ pub(crate) fn build_subagent(
 ) -> Agent {
     // Restricted toolset. `task` itself is never in core(), so nesting
     // stops here unless a frontend registers it.
-    let mut tools = ToolRegistry::for_profiles().subset(&profile.tools);
+    let mut tools = ToolRegistry::core().subset(&profile.tools);
     let mut system_prompt = profile.system_prompt.clone().unwrap_or_else(|| {
         format!(
             "You are the `{name}` subagent: {}. Complete the task and report your findings as plain text. Your final message is returned to the main agent.",

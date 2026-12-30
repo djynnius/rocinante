@@ -1,7 +1,9 @@
-//! `web_search` and `web_fetch`: the web for agents without a shell (holden,
-//! naomi). A search goes to DuckDuckGo's HTML page, which needs no key; a
-//! fetch reads one page as plain text, with its links listed after it.
-//! Both results reach the model as outside content (see `crate::outside`).
+//! `web_search` and `web_fetch`: the web for the main agent, and for crew
+//! members whose profile lists them (holden, naomi, ashford). A search goes
+//! to DuckDuckGo's HTML page, which needs no key; a fetch reads one page as
+//! plain text, with its links listed after it.
+//! Both results reach the model as outside content (see `crate::outside`),
+//! except a page this machine serves: the user's own dev server.
 //! Once an agent has read some, a fetch of an address that neither the user
 //! nor a page or search result named asks first: an address the model makes
 //! up can carry the project's data out
@@ -319,8 +321,8 @@ impl Tool for WebFetchTool {
 
     fn outside_source(&self, args: &serde_json::Value) -> Option<String> {
         let url = args.get("url").and_then(|v| v.as_str())?;
-        let host = Url::parse(url).ok()?.host_str()?.to_string();
-        Some(host)
+        let url = Url::parse(url).ok()?;
+        outside_host(&url)
     }
 
     async fn run(&self, args: serde_json::Value, ctx: &ToolCtx) -> ToolOutput {
@@ -391,7 +393,14 @@ async fn fetch(url: Url, offset: usize) -> ToolOutput {
             links: Vec::new(),
         }
     };
-    ToolOutput::ok(render(&at, &read, offset))
+    // A local address may have sent us on to another machine's page.
+    ToolOutput::ok(render(&at, &read, offset)).with_outside(outside_host(&at))
+}
+
+/// The host of `url`, unless it is this machine.
+fn outside_host(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    (!crate::outside::is_local(host)).then(|| host.to_string())
 }
 
 fn looks_like_html(text: &str) -> bool {
@@ -1033,6 +1042,24 @@ mod tests {
     }
 
     #[test]
+    fn a_page_this_machine_serves_is_not_outside_content() {
+        let source = |url: &str| WebFetchTool.outside_source(&json!({ "url": url }));
+        for own in [
+            "http://localhost:3000/admin",
+            "http://127.0.0.1:8080",
+            "http://[::1]:5173/",
+            "http://0.0.0.0:8000/x",
+        ] {
+            assert_eq!(source(own), None, "{own}");
+        }
+        assert_eq!(source("https://docs.rs/tokio").as_deref(), Some("docs.rs"));
+        // Names that only look local.
+        for other in ["http://localhost.evil.test/", "http://192.168.1.20/"] {
+            assert!(source(other).is_some(), "{other}");
+        }
+    }
+
+    #[test]
     fn a_long_page_comes_in_parts() {
         let at = Url::parse("https://example.com/long").unwrap();
         let page = Page {
@@ -1112,5 +1139,7 @@ mod tests {
             out.content,
             format!("http://{addr}/page\nTitle: Hi\n\nHello there.")
         );
+        // This machine served it.
+        assert_eq!(out.outside, None);
     }
 }

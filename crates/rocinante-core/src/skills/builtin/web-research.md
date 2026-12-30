@@ -1,11 +1,11 @@
 ---
 name: web-research
-description: "Browse the internet from the terminal: search the web, fetch and read pages, query JSON APIs, download files, verify claims with cited sources. Use when asked to search the web, look something up online, read a URL or documentation site, check current information, or download something."
+description: "Reach the internet from the terminal with curl: query JSON APIs, download files, and, for an agent without the web_search and web_fetch tools, search the web and read pages. Use when asked to download something or call a web API, or to look something up online when you have no web tools."
 ---
 
 # Web Research
 
-If your tools include `web_search` and `web_fetch`, use them instead of this skill. Otherwise there is no browser — the web is reached with the `bash` tool via curl. Follow the steps; cite a source URL for every fact you report.
+If your tools include `web_search` and `web_fetch`, use them to search and to read pages, and use only steps 4 to 6 here (JSON APIs, downloads, checking facts). Otherwise there is no browser — the web is reached with the `bash` tool via curl. Follow the steps; cite a source URL for every fact you report.
 
 1. **Check the tools**: `curl --version` (missing → try `wget`; both missing or no network → report that and stop).
 
