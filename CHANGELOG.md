@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.21.0] — 2026-12-30
+
+The main agent searches the web and reads pages itself, in every mode, and
+names the pages it used.
+
 ### Added
 
 - The main agent has `web_search` and `web_fetch` too: it looks things up and
