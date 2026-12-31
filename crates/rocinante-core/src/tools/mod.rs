@@ -8,6 +8,7 @@ pub mod repair;
 mod seen;
 mod traits;
 pub(crate) mod tree;
+pub mod voice_note;
 pub(crate) mod web;
 mod write;
 

@@ -3423,6 +3423,7 @@ name = "rocinante-tui"
 version = "1.21.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "crossterm",
  "futures",
  "ratatui",

@@ -120,6 +120,15 @@ impl Splitter {
     }
 }
 
+/// The sentences of a whole text. Code and tables are left out without a
+/// word: whoever hears this has no screen.
+pub fn sentences(text: &str) -> Vec<String> {
+    let mut splitter = Splitter::new();
+    let mut out = splitter.push(text);
+    splitter.end_line(&mut out);
+    out
+}
+
 fn ends_with_abbreviation(text: &str) -> bool {
     let last = text
         .split_whitespace()
@@ -285,6 +294,13 @@ mod tests {
     fn nothing_speakable_says_nothing() {
         assert!(all(&["---\n\n"]).is_empty());
         assert!(all(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_whole_text_leaves_code_out_without_mentioning_a_screen() {
+        let text = "Done. Run this:\n```\nmake\n```\nThen **restart**";
+        assert_eq!(sentences(text), ["Done.", "Run this:", "Then restart"]);
+        assert!(sentences("```\nmake\n```\n").is_empty());
     }
 
     #[test]

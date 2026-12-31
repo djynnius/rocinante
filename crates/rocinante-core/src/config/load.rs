@@ -403,9 +403,18 @@ pub fn builtin_agents() -> Vec<(&'static str, AgentProfileConfig)> {
                               runs the CLI, loads the matching skill, checks results numerically."
                     .to_string(),
                 model: None,
-                tools: ["read", "grep", "glob", "bash", "write", "skill", "toolbox"]
-                    .map(String::from)
-                    .to_vec(),
+                tools: [
+                    "read",
+                    "grep",
+                    "glob",
+                    "bash",
+                    "write",
+                    "skill",
+                    "toolbox",
+                    "voice_note",
+                ]
+                .map(String::from)
+                .to_vec(),
                 max_turns: 30,
                 system_prompt: Some(
                     "You are Monica Stuart, the documentarian — you make the media and you \
@@ -480,6 +489,7 @@ pub fn ashford() -> AgentProfileConfig {
             "skill",
             "web_search",
             "web_fetch",
+            "voice_note",
         ]
         .map(String::from)
         .to_vec(),

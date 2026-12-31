@@ -500,6 +500,18 @@ library (add more from their voice library on elevenlabs.io), and
 - `elevenlabs_model` picks the model: `eleven_flash_v2_5` (the default)
   is the fastest and cheapest.
 
+**Voice notes.** Ask for one ("send Ann a voice note saying I'm on my way")
+and it is made in the same voice: Phonon's, or ElevenLabs' with
+`tts = "elevenlabs"`. `/talk` needn't be on. The main agent, `ashford` (so a
+loop that answers your Signal messages can reply by voice) and `monica` have the
+`voice_note` tool for it; give it to an agent of your own by listing
+`"voice_note"` in its `tools`. A note is a WAV file in
+`~/.rocinante/voice/notes/`, deleted after a week, and takes at most 5,000
+characters (about five minutes). Making one doesn't ask; sending it is a
+command, which asks as usual. If ElevenLabs can't be used, Phonon makes the note
+and the agent tells you why. `deny = ["voice_note"]` under `[permissions]` turns
+it off.
+
 **Your own wake word.** `/talk wake Jarvis` (with `/talk` on) teaches a new
 word: say it three times, pausing after each. Rocinante keeps how whisper
 heard you (“Jarvis”, “Travis”…), so your pronunciation wakes it, and saves

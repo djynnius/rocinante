@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Voice notes in the voice you chose. Ask the main agent, `ashford` (a loop that
+  answers your messages, say) or `monica` for one, and the new `voice_note` tool
+  makes it with your `[voice]` settings: Phonon, or ElevenLabs when
+  `tts = "elevenlabs"`. Agents used to reach for any speaking program they found.
+
 ### Fixed
 
 - `[agents.holden] model = "…"`, which the guide recommends for giving one crew

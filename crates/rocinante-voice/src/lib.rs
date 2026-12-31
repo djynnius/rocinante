@@ -21,6 +21,7 @@ mod endpoint;
 mod filter;
 mod listener;
 pub mod models;
+pub mod note;
 mod playback;
 // Linux records at 16 kHz and plays at the voice's rate directly; it
 // resamples only what is played, for the echo canceller.

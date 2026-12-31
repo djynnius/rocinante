@@ -181,6 +181,7 @@ pub async fn build(
     let main_model = Arc::new(std::sync::Mutex::new(main_name.clone()));
     let subagent_model = Arc::new(std::sync::Mutex::new(None));
     rocinante_core::toolbox::configure(config);
+    rocinante_tui::enable_voice_notes(&cwd, config);
     let shared_config = Arc::new(config.clone());
 
     // The channel pair comes first: the scheduler and the crew report on it.

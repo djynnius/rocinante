@@ -23,6 +23,9 @@ impl ToolRegistry {
         r.register(Arc::new(super::GlobTool));
         r.register(Arc::new(super::WebSearchTool));
         r.register(Arc::new(super::WebFetchTool));
+        if let Some(tool) = super::voice_note::tool() {
+            r.register(Arc::new(tool));
+        }
         r
     }
 

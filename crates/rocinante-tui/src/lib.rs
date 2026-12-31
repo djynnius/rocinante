@@ -9,6 +9,8 @@ mod highlight;
 mod picker;
 mod shell_code;
 mod view;
+#[cfg(feature = "voice")]
+mod voice_note;
 
 use std::io::{self, Stdout};
 use std::time::Duration;
@@ -39,6 +41,15 @@ use view::view;
 
 pub use app::{ContextBreakdown, ScrutinyView, SessionInfo};
 pub use picker::{PickerOptions, pick_model};
+
+/// Give the agents the `voice_note` tool, when this build has a voice.
+#[cfg_attr(not(feature = "voice"), allow(unused_variables))]
+pub fn enable_voice_notes(cwd: &std::path::Path, config: &Config) {
+    #[cfg(feature = "voice")]
+    rocinante_core::tools::voice_note::set_narrator(std::sync::Arc::new(
+        voice_note::Recorder::new(cwd, &config.voice),
+    ));
+}
 
 const TICK: Duration = Duration::from_millis(33);
 

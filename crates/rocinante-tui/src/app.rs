@@ -235,6 +235,7 @@ fn activity(name: &str, summary: &str) -> String {
         "hook" => "running your hook".into(),
         "browser" => "looking at the page".into(),
         "web_fetch" | "web_search" | "fetch" | "websearch" => "reading up on the web".into(),
+        "voice_note" => "recording a voice note".into(),
         "task" => "waiting on a crew member".into(),
         "decide" => "waiting on fred's decisions".into(),
         _ => format!("using the {} tool", name.replace('_', " ")),

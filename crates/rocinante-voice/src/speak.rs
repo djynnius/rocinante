@@ -97,16 +97,7 @@ impl Speaker {
     ) -> Result<Self, String> {
         let (voice, rate) = match engine {
             Engine::Phonon { model_dir, voice } => {
-                let mut synth = load(&model_dir)?;
-                let voice = match voice {
-                    Some((name, path)) => {
-                        synth
-                            .add_voice_file(&name, &path)
-                            .map_err(|e| format!("cannot load the voice {name}: {e}"))?;
-                        Some(name)
-                    }
-                    None => None,
-                };
+                let (synth, voice) = load_phonon(&model_dir, voice)?;
                 let rate = synth.sample_rate();
                 (Voice::Phonon { synth, voice }, rate)
             }
@@ -209,6 +200,21 @@ fn chime(rate: u32) -> Vec<f32> {
         }
     }
     pcm
+}
+
+/// Phonon, and the name to ask it for `voice` by.
+pub(crate) fn load_phonon(
+    model_dir: &Path,
+    voice: Option<(String, PathBuf)>,
+) -> Result<(Synth, Option<String>), String> {
+    let mut synth = load(model_dir)?;
+    let Some((name, path)) = voice else {
+        return Ok((synth, None));
+    };
+    synth
+        .add_voice_file(&name, &path)
+        .map_err(|e| format!("cannot load the voice {name}: {e}"))?;
+    Ok((synth, Some(name)))
 }
 
 fn load(dir: &Path) -> Result<Synth, String> {
