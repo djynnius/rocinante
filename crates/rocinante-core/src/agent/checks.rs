@@ -326,9 +326,7 @@ pub(crate) async fn run(check: &Check, timeout: Duration, cancel: &CancellationT
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = match cmd.spawn() {
+    let (mut child, tree) = match crate::tools::Tree::spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => return Outcome::NotRun(format!("it could not start ({e})")),
     };
@@ -337,11 +335,11 @@ pub(crate) async fn run(check: &Check, timeout: Duration, cancel: &CancellationT
     let status = tokio::select! {
         status = child.wait() => status,
         () = tokio::time::sleep(timeout) => {
-            crate::tools::kill_tree(&mut child).await;
+            tree.end(&mut child).await;
             return Outcome::NotRun(format!("it ran out of time after {}s", timeout.as_secs()));
         }
         () = cancel.cancelled() => {
-            crate::tools::kill_tree(&mut child).await;
+            tree.end(&mut child).await;
             return Outcome::NotRun("the turn was cancelled".into());
         }
     };

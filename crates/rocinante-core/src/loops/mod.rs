@@ -1130,6 +1130,83 @@ mod tests {
         assert!(r.crew.status("ashford#1").is_none());
     }
 
+    /// Commands that start another program, which adds to `beats.txt` a few
+    /// times a second, for a minute at most. What is still running shows in
+    /// the file: Git Bash's process ids aren't the ones Windows knows.
+    fn heartbeats() -> Vec<&'static str> {
+        let mut commands = vec!["\"$BASH\" beat.sh; echo over", "\"$BASH\" beat.sh & wait"];
+        if cfg!(windows) {
+            // What signal-cli is there: a batch file that runs a program.
+            commands.push("./beat.bat; echo over");
+        }
+        commands
+    }
+
+    fn write_heartbeats(dir: &std::path::Path) {
+        let sh = "n=0\nwhile [ $n -lt 200 ]; do n=$((n+1)); echo x >> beats.txt; sleep 0.2; done\n";
+        let bat = "@echo off\r\nfor /l %%i in (1,1,60) do (\r\n  echo x>>beats.txt\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\n";
+        std::fs::write(dir.join("beat.sh"), sh).unwrap();
+        std::fs::write(dir.join("beat.bat"), bat).unwrap();
+    }
+
+    /// Start loop 1 with `ask`, stop it once `command`'s program runs, and
+    /// see that program end. Says what went wrong.
+    async fn stop_ends(r: Rig, command: &str, ask: &str) -> Option<String> {
+        let dir = r._dir.path();
+        write_heartbeats(dir);
+        let beats = || std::fs::metadata(dir.join("beats.txt")).map_or(0, |m| m.len());
+        r.say(ask);
+        let began = Instant::now();
+        while beats() < 6 {
+            if began.elapsed() > Duration::from_secs(30) {
+                return Some(format!("`{command}` never ran"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let said = r.say("stop 1");
+        assert!(said.starts_with("Loop 1 stopped"), "{said}");
+        // The batch file writes once a second.
+        let quiet = Duration::from_secs(if cfg!(windows) { 4 } else { 1 });
+        let stopped = Instant::now();
+        let (mut last, mut since) = (beats(), Instant::now());
+        while since.elapsed() < quiet {
+            if stopped.elapsed() > Duration::from_secs(15) {
+                return Some(format!("`{command}` still runs 15s after its loop stopped"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if beats() != last {
+                (last, since) = (beats(), Instant::now());
+            }
+        }
+        r.loops.shutdown().await;
+        None
+    }
+
+    #[tokio::test]
+    async fn stopping_a_loop_ends_the_command_it_listens_to() {
+        let wrong = futures::future::join_all(heartbeats().into_iter().map(async |command| {
+            let ask = format!("listen to `{command}` tell me what arrives");
+            stop_ends(rig(vec![]), command, &ask).await
+        }))
+        .await;
+        assert!(wrong.iter().all(Option::is_none), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_loop_ends_the_command_its_run_started() {
+        let wrong = futures::future::join_all(heartbeats().into_iter().map(async |command| {
+            let call = Say::Call("bash", json!({ "command": command }));
+            let rules = PermissionsConfig {
+                allow: vec!["Bash".into()],
+                ..Default::default()
+            };
+            let r = rig_with(vec![call], Duration::ZERO, rules);
+            stop_ends(r, command, "1h do it").await
+        }))
+        .await;
+        assert!(wrong.iter().all(Option::is_none), "{wrong:#?}");
+    }
+
     #[cfg(unix)] // runs a shell
     #[tokio::test]
     async fn commands_run_beside_the_main_agent_and_edits_take_turns() {

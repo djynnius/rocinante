@@ -13,6 +13,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   `description`". A crew member's profile without a `description` now changes
   only the keys it names and keeps the rest of the built-in one. With a
   `description` it replaces the built-in one, as before.
+- On Windows, stopping a command ends everything it started. `/loop stop`, Esc,
+  a timeout, and a hook or check that ran out of time ended only the shell, and
+  the program it had started ran on. A command a loop listens to now also ends
+  when the terminal is closed.
 
 ## [1.21.0] — 2026-12-30
 

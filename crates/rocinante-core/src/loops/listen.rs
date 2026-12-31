@@ -7,7 +7,6 @@ use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -17,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::request::Source;
+use crate::tools::Tree;
 
 /// The longest message kept, in characters.
 const MAX_MESSAGE: usize = 8_000;
@@ -132,61 +132,42 @@ fn signal_message(envelope: &serde_json::Value) -> Option<String> {
 
 // ----------------------------------------------------------- commands
 
-/// The command's whole process group, killed when this is dropped: the
+/// The command and everything it started, killed when this is dropped: the
 /// loop stopped, or the session ended.
 struct Running {
     child: Child,
-    /// Its process group (Unix), or its own id.
-    group: Option<u32>,
+    tree: Tree,
 }
 
 /// The groups of every running listener: a closed terminal ends Rocinante
 /// without dropping anything, and a listener could then run on for days.
-static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// (Windows ends them itself.)
+#[cfg(unix)]
+static GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 impl Running {
-    fn new(child: Child) -> Self {
-        let group = child.id();
-        if let Some(group) = group {
+    fn start(cmd: &mut tokio::process::Command) -> std::io::Result<Self> {
+        let (child, tree) = Tree::spawn_for_the_session(cmd)?;
+        #[cfg(unix)]
+        if let Some(group) = tree.group() {
             GROUPS.lock().unwrap().push(group);
             end_with_the_session();
         }
-        Self { child, group }
+        Ok(Self { child, tree })
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(group) = self.group {
-            // What the command left running in the background goes too, on
-            // Unix even when the command itself has ended. (On Windows its
-            // id may be another program's by then.)
-            if cfg!(unix) || self.child.id().is_some() {
-                kill_group(group);
-            }
+        // What the command left running in the background goes too, even
+        // when the command itself has ended.
+        self.tree.kill();
+        #[cfg(unix)]
+        if let Some(group) = self.tree.group() {
             GROUPS.lock().unwrap().retain(|g| *g != group);
         }
         let _ = self.child.start_kill();
     }
-}
-
-#[cfg(unix)]
-fn kill_group(group: u32) {
-    // SAFETY: a plain signal to a group made with process_group(0).
-    unsafe {
-        libc::kill(-(group as i32), libc::SIGKILL);
-    }
-}
-
-/// The command and everything it started.
-#[cfg(not(unix))]
-fn kill_group(id: u32) {
-    let _ = std::process::Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &id.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// Kill the listeners when a closed terminal or `kill` ends Rocinante, then
@@ -216,7 +197,7 @@ fn end_with_the_session() {
                 };
                 heard.recv().await;
                 for group in GROUPS.lock().unwrap().iter() {
-                    kill_group(*group);
+                    crate::tools::tree::kill_group(*group);
                 }
                 // SAFETY: back to the default handler, which ends us.
                 unsafe {
@@ -227,9 +208,6 @@ fn end_with_the_session() {
         }
     });
 }
-
-#[cfg(not(unix))]
-fn end_with_the_session() {}
 
 struct Ran {
     /// Lines it said, and how many of them were new messages.
@@ -296,9 +274,7 @@ async fn run_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut running = Running::new(cmd.spawn()?);
+    let mut running = Running::start(&mut cmd)?;
     let stdout = running.child.stdout.take().expect("piped");
     let stderr = running.child.stderr.take().expect("piped");
 

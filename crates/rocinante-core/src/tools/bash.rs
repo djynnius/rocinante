@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use super::traits::{Tool, ToolCtx, ToolKind, ToolOutput, truncate_output};
+use super::tree::Tree;
 use crate::agent::events::AgentEvent;
 
 pub struct BashTool;
@@ -77,11 +78,9 @@ impl Tool for BashTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Own process group so cancellation kills the whole tree, not just the shell.
-        #[cfg(unix)]
-        cmd.process_group(0);
 
-        let mut child = match cmd.spawn() {
+        // Cancelling kills the whole tree, not just the shell.
+        let (mut child, tree) = match Tree::spawn(&mut cmd) {
             Ok(c) => c,
             Err(e) => return ToolOutput::error(format!("cannot spawn shell: {e}")),
         };
@@ -125,14 +124,14 @@ impl Tool for BashTool {
                     break status;
                 }
                 () = &mut deadline => {
-                    kill_tree(&mut child).await;
+                    tree.end(&mut child).await;
                     let out = truncate_output(&collected, MAX_LINES, MAX_BYTES);
                     return ToolOutput::error(format!(
                         "command timed out after {}s\n{out}", timeout.as_secs()
                     ));
                 }
                 () = ctx.cancel.cancelled() => {
-                    kill_tree(&mut child).await;
+                    tree.end(&mut child).await;
                     return ToolOutput::error("command cancelled by user");
                 }
             }
@@ -194,17 +193,6 @@ pub(crate) fn shell_quote(text: &str) -> String {
         return format!("'{}'", text.replace('\'', "''"));
     }
     format!("'{}'", text.replace('\'', r"'\''"))
-}
-
-pub(crate) async fn kill_tree(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        // Negative pid = the whole process group we created with process_group(0).
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
-    }
-    let _ = child.kill().await;
 }
 
 #[cfg(test)]
@@ -287,6 +275,27 @@ mod tests {
             "kill took {:?}",
             start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_that_ends_leaves_its_background_program_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            cwd: dir.path().to_path_buf(),
+            ..ctx()
+        };
+        let command = "(sleep 2; echo x > left.txt) >/dev/null 2>&1 & echo started";
+        let out = BashTool
+            .run(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        assert!(out.content.contains("started"), "{}", out.content);
+        let left = dir.path().join("left.txt");
+        assert!(!left.exists(), "it had time to finish by itself");
+        let start = Instant::now();
+        while !left.exists() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it was killed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[tokio::test]
