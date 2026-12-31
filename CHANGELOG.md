@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.22.0] — 2026-12-31
+
+Voice notes in the voice you chose, and on Windows stopping a command really
+stops it.
+
 ### Added
 
 - Voice notes in the voice you chose. Ask the main agent, `ashford` (a loop that
