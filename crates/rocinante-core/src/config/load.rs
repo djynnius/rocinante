@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use figment::{
     Figment,
-    providers::{Env, Format, Toml},
+    providers::{Env, Format, Serialized, Toml},
 };
 
 use super::schema::{AgentProfileConfig, Config, ProviderConfig};
@@ -92,16 +92,15 @@ fn load_layered(
         }
     }
 
-    let mut config: Config = figment
+    figment = figment
         // LOG is the tracing filter (read by the CLI) and ECHO_DUMP a /talk
         // debugging switch (read by the voice crate), not config keys.
         .merge(
             Env::prefixed("ROCINANTE_")
                 .ignore(&["LOG", "ECHO_DUMP"])
                 .split("__"),
-        )
-        .extract()
-        .map_err(Box::new)?;
+        );
+    let mut config: Config = adjust_crew(figment).extract().map_err(Box::new)?;
     config.untrusted_stripped = stripped;
     config.project_trusted = trusted;
     // Merging replaces a list, so a project's hooks would drop yours: both
@@ -244,7 +243,7 @@ fn sanitize_untrusted_project(raw: &str) -> (String, Vec<String>) {
 /// Rocinante's crew in *The Expanse*. Injected into `[agents]` unless the
 /// user disabled them or defined an agent of the same name (user wins).
 /// None names a model: they run on whatever model the session is on.
-/// Pin one with `[agents.<name>] model = …`.
+/// Pin one with `[agents.<name>] model = …` (see [`adjust_crew`]).
 pub fn builtin_agents() -> Vec<(&'static str, AgentProfileConfig)> {
     let read_only = || vec!["read".to_string(), "grep".to_string(), "glob".to_string()];
     let agent = |description: &str, prompt: &str, max_turns: u32| AgentProfileConfig {
@@ -501,14 +500,13 @@ pub const FRED: &str = "fred";
 /// `[decisions] model` when one is set. Injection and the frontend's
 /// "is this the built-in?" check both use it.
 pub fn builtin_agents_for(config: &Config) -> Vec<(&'static str, AgentProfileConfig)> {
+    crew_deciding_on(config.decisions.model.as_deref())
+}
+
+/// The built-in crew, with `fred` on `decision_model` when there is one.
+fn crew_deciding_on(decision_model: Option<&str>) -> Vec<(&'static str, AgentProfileConfig)> {
     let mut agents = builtin_agents();
-    let model = config
-        .decisions
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty());
-    if let Some(model) = model {
+    if let Some(model) = decision_model.map(str::trim).filter(|m| !m.is_empty()) {
         for (name, profile) in &mut agents {
             if *name == FRED {
                 profile.model = Some(model.to_string());
@@ -529,6 +527,35 @@ fn inject_local_provider(config: &mut Config) {
             threads: 0,
             gpu_layers: None,
         });
+}
+
+/// `[agents.holden] model = "…"` changes only holden's model. A profile named
+/// after a crew member that has no `description` keeps the built-in's value
+/// for every key it leaves out. With a `description` it is an agent of the
+/// user's own, which takes nothing from the built-in.
+fn adjust_crew(mut figment: Figment) -> Figment {
+    let Some(yours) = figment
+        .find_value("agents")
+        .ok()
+        .and_then(|agents| agents.into_dict())
+    else {
+        return figment;
+    };
+    let decision_model = figment
+        .find_value("decisions.model")
+        .ok()
+        .and_then(|model| model.into_string());
+    for (name, builtin) in crew_deciding_on(decision_model.as_deref()) {
+        let adjusts = yours
+            .get(name)
+            .and_then(|profile| profile.as_dict())
+            .is_some_and(|profile| !profile.contains_key("description"));
+        if adjusts {
+            // `join` keeps what is already set.
+            figment = figment.join(Serialized::default(&format!("agents.{name}"), builtin));
+        }
+    }
+    figment
 }
 
 fn inject_builtin_agents(config: &mut Config) {
@@ -1046,8 +1073,65 @@ mod tests {
         .unwrap();
         let config = load_from(Path::new("/nonexistent/a.toml"), &project).unwrap();
         assert_eq!(config.agents["naomi"].description, "my naomi");
+        // It is your own agent: nothing comes from the built-in.
+        assert!(config.agents["naomi"].tools.is_empty());
+        assert_eq!(config.agents["naomi"].system_prompt, None);
         // Other crew still injected alongside the override.
         assert!(config.agents.contains_key("amos"));
+    }
+
+    #[test]
+    fn a_crew_profile_without_a_description_changes_only_what_it_names() {
+        for (name, builtin) in builtin_agents() {
+            let config = load_project(&format!("[agents.{name}]\nmodel = \"qwen3:8b\"\n")).unwrap();
+            let expected = AgentProfileConfig {
+                model: Some("qwen3:8b".into()),
+                ..builtin
+            };
+            assert_eq!(config.agents[name], expected);
+            assert_eq!(config.agents.len(), builtin_agents().len());
+        }
+        // A list you name replaces the built-in's, not adds to it.
+        let config = load_project("[agents.holden]\ntools = [\"read\"]\nmax_turns = 40\n").unwrap();
+        let holden = &config.agents["holden"];
+        assert_eq!((holden.tools.len(), holden.max_turns), (1, 40));
+        assert_eq!(holden.model, None);
+        assert!(holden.system_prompt.is_some());
+    }
+
+    #[test]
+    fn an_adjusted_crew_member_survives_the_other_settings() {
+        // fred keeps the decision model unless his profile names another.
+        let fred = |profile: &str| {
+            let toml = format!("[decisions]\nmodel = \"local/kev-4b\"\n[agents.fred]\n{profile}\n");
+            load_project(&toml).unwrap().agents[FRED].model.clone()
+        };
+        assert_eq!(fred("max_turns = 4").as_deref(), Some("local/kev-4b"));
+        assert_eq!(fred("model = \"qwen3:8b\"").as_deref(), Some("qwen3:8b"));
+        // With the crew off, the one you name is there and the rest are not.
+        let config = load_project(
+            "[defaults]\nbuiltin_agents = false\n[agents.ashford]\nmodel = \"qwen3:8b\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.agents.len(), 1);
+        assert_eq!(config.agents[ASHFORD].tools, ashford().tools);
+        // Your file and a project's add up.
+        let dir = tempfile::tempdir().unwrap();
+        let (user, project) = (dir.path().join("u.toml"), dir.path().join("p.toml"));
+        std::fs::write(&user, "[agents.holden]\nmodel = \"qwen3:8b\"\n").unwrap();
+        std::fs::write(&project, "[agents.holden]\nmax_turns = 40\n").unwrap();
+        let holden = &load_from(&user, &project).unwrap().agents["holden"];
+        assert_eq!(holden.model.as_deref(), Some("qwen3:8b"));
+        assert_eq!(holden.max_turns, 40);
+    }
+
+    #[test]
+    fn mistakes_in_a_profile_are_still_reported() {
+        // Only the crew has something to fall back on.
+        let error = load_project("[agents.scout]\nmodel = \"qwen3:8b\"\n").unwrap_err();
+        assert!(error.to_string().contains("description"), "{error}");
+        let error = load_project("[agents.holden]\nmodle = \"qwen3:8b\"\n").unwrap_err();
+        assert!(error.to_string().contains("modle"), "{error}");
     }
 
     #[test]

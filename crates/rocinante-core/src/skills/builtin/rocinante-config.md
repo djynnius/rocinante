@@ -121,6 +121,13 @@ tools = ["read", "grep", "glob"]
 max_turns = 15
 ```
 
+**Another model for one built-in crew member** (naomi, miller, alex, bobbie, amos, holden, camina, avasarala, monica, ashford, fred). Write ONLY the lines below. Do NOT add `description`: with it, the profile replaces the built-in one and loses its tools and instructions.
+
+```toml
+[agents.holden]
+model = "FILL_IN_ALIAS"
+```
+
 **Permissions**:
 
 ```toml

@@ -859,10 +859,12 @@ parallelism). An agent of your own does the same when it leaves `model` out;
 older configs that say `model = "main"` behave this way too unless you define
 a `main` alias. Repoint any to a stronger model — e.g. `[agents.holden] model
 = "oracle"` where `oracle` is an alias for Claude/Gemini — or disable the
-whole crew with `[defaults] builtin_agents = false`. Define your own
-`[agents.*]` too; a same-named profile overrides the built-in. A profile
-whose `tools` list includes `"skill"` gets the skill tool plus the skill
-index in its prompt.
+whole crew with `[defaults] builtin_agents = false`. A crew member's profile
+without a `description` changes only the keys it names (`model`, `tools`,
+`max_turns`, `system_prompt`); with a `description` it replaces the built-in
+one entirely. Define your own `[agents.*]` too; those need a `description`.
+A profile whose `tools` list includes `"skill"` gets the skill tool plus the
+skill index in its prompt.
 
 The main agent decides when to delegate — and to which model. At startup
 Rocinante inventories every switchable model (local sizes and parameter

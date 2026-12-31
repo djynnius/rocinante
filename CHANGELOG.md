@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `[agents.holden] model = "…"`, which the guide recommends for giving one crew
+  member another model, stopped Rocinante from starting with "missing field
+  `description`". A crew member's profile without a `description` now changes
+  only the keys it names and keeps the rest of the built-in one. With a
+  `description` it replaces the built-in one, as before.
+
 ## [1.21.0] — 2026-12-30
 
 The main agent searches the web and reads pages itself, in every mode, and
